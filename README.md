@@ -8,7 +8,7 @@ ARM926EJ-S · ARMv5TE + Thumb-1 · MOCOR / ThreadX · `eframe` / `egui` desktop 
 
 [![Rust](https://img.shields.io/badge/Rust-2024_edition-DEA584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Dependencies](https://img.shields.io/badge/deps-eframe_%7C_egui_%7C_serde_%7C_toml-4B8BBE?style=flat-square)](Cargo.toml)
-[![Tests](https://img.shields.io/badge/tests-97_passing-2EA44F?style=flat-square)](#testing)
+[![Tests](https://img.shields.io/badge/tests-103_passing-2EA44F?style=flat-square)](#testing)
 [![Build](https://img.shields.io/badge/build-offline-555555?style=flat-square)]()
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square)](LICENSE)
 
@@ -23,13 +23,13 @@ ARM926EJ-S · ARMv5TE + Thumb-1 · MOCOR / ThreadX · `eframe` / `egui` desktop 
 
 ## Highlights
 
-- **Stage 1 — bare-metal `fpdoom` ecosystem (complete):** full chain-boot **`sdboot1.bin → fpmenu.bin → fpdoom.bin / fpj2me.bin`**, running `retris.bin`, Doom 1, and J2ME games (*Blur Racing*, *Assassin's Creed*, *God of War*, …) with write-through FAT32 SDIO0 persistence and dynamic `128×160 ↔ 160×128` LCD geometry.
+- **Stage 1 — bare-metal `fpdoom` ecosystem (complete, ~72 MIPS):** full chain-boot **`sdboot1.bin → fpmenu.bin → fpdoom.bin / fpj2me.bin`**, running `retris.bin`, Doom 1, and J2ME games (*Blur Racing*, *Assassin's Creed*, *God of War*, …) with write-through FAT32 SDIO0 persistence, dynamic `128×160 ↔ 160×128` LCD geometry, and a pure-Rust decoded block cache (`step_block`, **~71.5–72.7 MIPS** / **~34.4–34.7 ms/frame** on `fpdoom`).
 - **Stage 2 — stock MOCOR / ThreadX cold boot (interactive):** boots an unmodified 4 MiB **itel it2163 `flash.bin`** from the ARM926EJ-S reset vector through CP15 MMU, demand-paged ZIPDEC LZMA, SFC/LCDC/OSD1 capture-to-memory, and live keypad IRQs into MOCOR's own ISR. Reaches the composited **home screen**, 3×3 Menu, Contacts, and dialer with working D-pad/digit input.
 - **Profile-driven desktop app:** persistent boot profiles (`~/.config/sc6531e-emu/profiles.toml`), a profile editor with native `kdialog`/`zenity` pickers and read-only path validation, leading `~/` expansion, Stage 1 `sdboot1` load/entry parity with `--load-addr 0x40004000`, and CLI overrides for quick boots.
 - **Toggleable `itel it2163` virtual handset:** procedural rounded matte-graphite shell with clickable softkeys, Call/End, D-pad/OK, and 3×4 keypad — or bring your own PNG shell overlay from `~/.config/sc6531e-emu/assets/`.
 - **Interactive FAT32 SD Image Editor:** OpenIV-style virtual browser/editor for SD card images — create or open an image, browse folders, add/rename/delete entries, drag & drop files recursively, then package atomically and attach as the active profile's `sd` extra bin.
 - **Background emulation worker:** the UI never blocks on emulation. CPU + bus run on a dedicated thread behind a double-buffered frame/stat channel with pause, reset, profile reboot, and clean shutdown.
-- **100% native Rust:** custom ARM926EJ-S interpreter core with **no Unicorn, no QEMU, no Python bindings**.
+- **100% native Rust:** custom ARM926EJ-S interpreter + decoded block cache with **no Unicorn, no QEMU, no Python bindings**.
 
 ## Architecture
 
@@ -44,7 +44,7 @@ flowchart LR
     end
 
     subgraph Worker["sc6531e-emu-worker thread"]
-        CPU["ARM926EJ-S core<br/>ARMv5TE + Thumb-1"]
+        CPU["ARM926EJ-S core<br/>ARMv5TE + Thumb-1 + block cache"]
         BUS["SC6531E bus & peripherals<br/>LCDC · keypad · timers · SFC · SDIO"]
         CPU <--> BUS
     end
@@ -61,6 +61,7 @@ flowchart LR
 | Component | Details |
 | :--- | :--- |
 | **ARM926EJ-S Core** | Pure-Rust ARMv5TE + Thumb-1 interpreter (`r0..r15`, banked `USR/SYS/SVC/IRQ/FIQ/ABT/UND` registers & `SPSR`, `BXJ` fallback to `BX`) |
+| **Block Cache (`cache.rs`)** | Decoded basic-block execution (`step_block` + out-of-line `execute_block_ops`) with block-boundary IRQ/FIQ checks and per-4 KiB page invalidation hooks (`code_epoch`) |
 | **Barrel Shifter** | Full ARMv5 shift semantics (`LSL/LSR/ASR/ROR/RRX` imm & reg, `LSR #0 → 32`, `ASR #0 → 32`, inverted borrow on `SUB`/`SBC`) |
 | **DSP & ARMv5TE** | `CLZ`, `BLX` imm/reg, `LDRD`/`STRD`, `SMULxy`/`SMLAxy`/`SMLAWy`/`SMULWy`/`SMLALxy`, `QADD`/`QSUB`/`QDADD`/`QDSUB`, unaligned `LDR` rotation |
 | **CP15 & MMU** | Main ID `0x4106_9265`, 1 MiB sections, 2-level coarse/fine tables (64 KiB / 4 KiB / 1 KiB), lazily allocated 256-entry direct-mapped TLB (`MMU=0` fast path), high vectors (`V`), `WFI` (`c7, c0, 4`), D-cache test/clean (`Z=1`), Base Restored Data Abort |
@@ -113,7 +114,7 @@ flowchart LR
 **Build and test (offline):**
 
 ```bash
-# Run the full test suite — 97 unit & integration tests
+# Run the full test suite — 103 unit & integration tests
 cargo test --offline
 
 # Build the optimized release binary ([profile.release]: opt-level 3, thin LTO, 1 codegen unit)
@@ -269,7 +270,7 @@ cargo build --offline --release
 | Suite | Tests | Covers |
 | :--- | ---: | :--- |
 | `lib` (`src/`) | 40 | CPU helpers, controller/display, profile persistence, GUI input bridging, worker boot/reboot/publish, virtual body pointer handling, SD editor virtual tree/MBR FAT32 mtools packaging and cleanup |
-| `armv5te` | 10 | ARMv5TE/Thumb decoding, DSP ops, CP15 MMU/abort semantics |
+| `armv5te` | 16 | ARMv5TE/Thumb decoding, DSP ops, CP15 MMU/abort semantics, block-cache execution/IRQ/self-mod regression tests |
 | `sc6531e_bus` | 46 | Peripherals, LCDC/CAP/OSD1, SFC, SDIO, keypad queues/IRQs, timers, AON/ADI/DSP handshakes |
 | `single_step` | 1 | Optional SingleStepTests/ARM7TDMI harness (runs when JSON vectors are present, skips otherwise) |
 
@@ -277,7 +278,7 @@ cargo build --offline --release
 
 ```text
 src/
-├── cpu/          ARM926EJ-S core, CP15 MMU, barrel shifter, Thumb
+├── cpu/          ARM926EJ-S core, CP15 MMU, barrel shifter, Thumb, decoded block cache (`cache.rs`)
 ├── bus/          SC6531E memory map + bus wiring
 ├── periph/       LCDC/GC9106, SFC, SDIO, keypad, timers, ADI/PMIC, DSP, ZIPDEC…
 ├── config/       Profile/BootMode model + XDG profile store
@@ -291,7 +292,7 @@ See **[DEVLOG.md](DEVLOG.md)** for the chronological hardware bring-up and root-
 
 ## Roadmap
 
-**Working now:** Stage 1 chain-boot + Doom/J2ME/retris · Stage 2 cold boot to live MOCOR home screen and interactive Menu/Contacts/dialer · profile editor and persistent boot profiles · itel it2163 virtual body with keyboard/mouse input · interactive FAT32 SD Image Editor with drag & drop and atomic packaging · background worker with live HUD.
+**Working now:** Stage 1 chain-boot + Doom/J2ME/retris (~72 MIPS block cache) · Stage 2 cold boot to live MOCOR home screen and interactive Menu/Contacts/dialer · profile editor and persistent boot profiles · itel it2163 virtual body with keyboard/mouse input · interactive FAT32 SD Image Editor with drag & drop and atomic packaging · background worker with live HUD.
 
 **Stage 2 remaining gaps:**
 

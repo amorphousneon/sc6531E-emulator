@@ -369,7 +369,7 @@ Disassembling `0x0827_32A0..0x0827_3354`, `0x0807_522E`/`0x0807_5254`, and the S
 - **Docs:** corrected README Stage 1 `0x4000_4000` default and added `--load-addr 0x40004000` to the CLI example.
 - **Verification:** `cargo check --offline --all-targets` clean, `cargo test --offline` `97/97` passed, `cargo build --offline --release` clean, `git diff --check` clean. No changes to `src/periph/*`, `src/cpu/*`, `src/bus/*`, `flash.bin`, or the user's `profiles.toml`.
 
-### 35. CPU / Emulator Loop Performance Pass
+### 35. CPU / Emulator Loop Performance Pass 1
 - **Measurement harness (temporary, removed after measurement):** release build on the host i3-7020U with a fixed-budget headless benchmark (`tick_only`, no-tick tight ARM/Thumb loops, and 10M-step `sdboot1.bin` chain-boot with `flash.bin` + `sd2.img`).
 - **Baseline:** `tick_only` ~58 M/s, tight ARM loop ~25 MIPS, tight Thumb loop ~24 MIPS, `sdboot1` ~12 MIPS (per-instruction `bus.tick` + SDIO command `eprintln!` + unoptimized release profile).
 - **Changes:**
@@ -381,3 +381,15 @@ Disassembling `0x0827_32A0..0x0827_3354`, `0x0807_522E`/`0x0807_5254`, and the S
   - **Release profile (`Cargo.toml`):** `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`; README documents optional `RUSTFLAGS="-C target-cpu=native"`.
 - **After (representative runs):** `tick_only` ~73–86 M/s, tight ARM/Thumb loops ~36–43 MIPS, `sdboot1` ~17–18 MIPS (~1.5× baseline) with identical `end_pc=0x140008BA`, cycle count (`19,732,644`), and framebuffer refresh.
 - **Verification:** `cargo check --offline --all-targets`, `cargo test --offline` (`97/97`), `cargo build --offline --release`, `git diff --check`; all temporary benchmark/scratch files removed.
+
+### 36. Performance Pass 2 — Decoded Block Cache (`~72 MIPS` on `fpdoom`)
+- **Changes:**
+  - **Production block cache (`src/cpu/cache.rs`, `src/cpu/mod.rs`, `src/ui/worker.rs`):** Added decoded basic-block execution (`step_block` + out-of-line `execute_block_ops`) with block-boundary IRQ/FIQ checks, `#[inline(always)]` on `Cpsr::cond_passed`, `code_epoch` / per-4 KiB page invalidation hooks (`mark_code_page`, `note_psram_code_write`, `note_sram_code_write`), and `step_block` wired into `src/ui/worker.rs`.
+  - **Tick batch tuning (`src/bus/sc6531e.rs`):** Increased `DEFERRED_TICK_BATCH_CYCLES` from `128` to `512`.
+  - **Regression tests (`tests/armv5te.rs`):** Added 6 new block-cache regression tests using `MemBus::with_cache()` (including pending IRQ and self-modifying Thumb store checks; fixed test encodings `0xE3A0_1002` for `MOV r1, #2` and `0x5288` for `STRH r0, [r1, r2]`), bringing total tests to **`103/103`**.
+- **Experiment reverted (`src/bus/sc6531e.rs`):** Tested explicit `off + N <= self.psram.len()` slice indexing and flipped `in_id_mode()` branches in `read8`/`read16`/`read32`/`write16`/`write32`, which regressed gameplay performance (~64.8–66.2 MIPS on `65M→70M` and ~61.1–63.7 MIPS on `56M→70M`). Reverted those 5 hunks back to `.get()` / `.get_mut()` and `!self.smc.in_id_mode()`.
+- **Verified `fpdoom` benchmarks (`GAME=1`, `chrt -f 50 taskset -c 1`, `end_pc=0x14017226`, `cycles=131528226`, `refreshes=24`):**
+  - `MEASURE_START=65000000 → 70000000` (`4,999,999` steps, `2` refreshes): **71.98–72.66 MIPS** (median **72.16**, **34.41–34.73 ms/frame**).
+  - `MEASURE_START=56000000 → 70000000` (`13,999,999` steps, `3` refreshes): **71.51–72.54 MIPS** (median **71.87**, **64.33–65.26 ms/frame**).
+  - Full `DONE` (`70,000,003` steps): **52.44–56.17 MIPS** (`1.246–1.335s`).
+- **Verification:** `cargo test --offline` (`103/103`), `cargo build --offline --release` (0 warnings), `git diff --check` clean.

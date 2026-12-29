@@ -360,26 +360,35 @@ impl KeymapProfile {
 
     /// Resolve a CLI/profile `--keymap` specifier: built-in preset name, explicit
     /// file path (with `~/` expansion), or bare filename inside `keymaps_dir()`.
-    pub fn resolve_spec(spec: &str, _chip: ChipVariant) -> Result<Self, String> {
+    pub fn resolve_spec(spec: &str, chip: ChipVariant) -> Result<Self, String> {
+        Self::resolve_spec_with_path(spec, chip).map(|(km, _)| km)
+    }
+
+    /// Resolve a keymap specifier and also return its source file path when loaded
+    /// from disk (`None` for built-in presets).
+    pub fn resolve_spec_with_path(
+        spec: &str,
+        _chip: ChipVariant,
+    ) -> Result<(Self, Option<PathBuf>), String> {
         let trimmed = spec.trim();
         if trimmed.is_empty() {
             return Err("empty keymap specifier".to_string());
         }
         if let Some(preset) = Self::by_preset_name(trimmed) {
-            return Ok(preset);
+            return Ok((preset, None));
         }
         let expanded = crate::config::expand_tilde_path(Path::new(trimmed));
         if expanded.is_file() {
-            return Self::load_from_file(&expanded);
+            return Self::load_from_file(&expanded).map(|km| (km, Some(expanded)));
         }
         let in_dir = keymaps_dir().join(trimmed);
         if in_dir.is_file() {
-            return Self::load_from_file(&in_dir);
+            return Self::load_from_file(&in_dir).map(|km| (km, Some(in_dir)));
         }
         for ext in ["toml", "json"] {
             let candidate = keymaps_dir().join(format!("{trimmed}.{ext}"));
             if candidate.is_file() {
-                return Self::load_from_file(&candidate);
+                return Self::load_from_file(&candidate).map(|km| (km, Some(candidate)));
             }
         }
         Err(format!(
@@ -529,8 +538,11 @@ impl KeymapProfile {
         Ok(km)
     }
 
-    /// Save this keymap to a `.json` or `.toml` file (format chosen by extension; defaults to TOML).
+    /// Save this keymap atomically to a `.json` or `.toml` file (format chosen by extension; defaults to TOML).
     pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
+        use std::io::Write;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -548,8 +560,28 @@ impl KeymapProfile {
             _ => toml::to_string_pretty(&file)
                 .map_err(|e| format!("cannot serialize TOML keymap: {e}"))?,
         };
-        std::fs::write(path, text)
-            .map_err(|e| format!("cannot write keymap {}: {e}", path.display()))
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("keymap.toml");
+        let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
+        let write_res = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        });
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot write keymap {}: {e}", tmp.display()));
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot replace keymap {}: {e}", path.display()));
+        }
+        Ok(())
     }
 }
 
@@ -616,12 +648,21 @@ impl KeymapFile {
 }
 
 fn parse_keymap_json(text: &str) -> Result<KeymapProfile, String> {
-    if let Ok(file) = serde_json::from_str::<KeymapFile>(text)
-        && !text.contains("\"cells\"")
-    {
-        return Ok(file.into_profile());
+    let value: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("invalid JSON keymap: {e}"))?;
+    let Some(obj) = value.as_object() else {
+        return Err("invalid JSON keymap: expected a JSON object".to_string());
+    };
+    if obj.contains_key("keys") {
+        serde_json::from_value::<KeymapFile>(value)
+            .map(KeymapFile::into_profile)
+            .map_err(|e| format!("invalid sparse keymap JSON: {e}"))
+    } else if obj.contains_key("cells") {
+        serde_json::from_value::<KeymapProfile>(value)
+            .map_err(|e| format!("invalid matrix keymap JSON: {e}"))
+    } else {
+        Err("invalid JSON keymap: missing required 'keys' or 'cells' field".to_string())
     }
-    serde_json::from_str::<KeymapProfile>(text).map_err(|e| e.to_string())
 }
 
 fn parse_keymap_toml(text: &str) -> Result<KeymapProfile, String> {
@@ -687,13 +728,39 @@ pub fn discover_custom_keymaps_in(dir: &Path) -> Vec<(PathBuf, KeymapProfile)> {
     found
 }
 
-/// Delete a custom keymap file from disk.
-pub fn delete_custom_keymap(path: &Path) -> Result<(), String> {
+/// Delete a custom `.toml`/`.json` keymap file stored inside `dir`.
+pub fn delete_custom_keymap_in(path: &Path, dir: &Path) -> Result<(), String> {
     if !path.is_file() {
         return Err(format!("keymap file does not exist: {}", path.display()));
     }
-    std::fs::remove_file(path)
-        .map_err(|e| format!("cannot delete keymap {}: {e}", path.display()))
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase());
+    if !matches!(ext.as_deref(), Some("json") | Some("toml")) {
+        return Err(format!(
+            "refusing to delete non-keymap file (expected .toml/.json): {}",
+            path.display()
+        ));
+    }
+    let canon_dir = std::fs::canonicalize(dir)
+        .map_err(|e| format!("cannot resolve keymaps directory {}: {e}", dir.display()))?;
+    let canon_path = std::fs::canonicalize(path)
+        .map_err(|e| format!("cannot resolve keymap path {}: {e}", path.display()))?;
+    if !canon_path.starts_with(&canon_dir) {
+        return Err(format!(
+            "refusing to delete keymap outside {}: {}",
+            canon_dir.display(),
+            path.display()
+        ));
+    }
+    std::fs::remove_file(&canon_path)
+        .map_err(|e| format!("cannot delete keymap {}: {e}", canon_path.display()))
+}
+
+/// Delete a custom `.toml`/`.json` keymap file from [`keymaps_dir`].
+pub fn delete_custom_keymap(path: &Path) -> Result<(), String> {
+    delete_custom_keymap_in(path, &keymaps_dir())
 }
 
 /// Parse an optional hex byte string (e.g. `"0x70"`, `"70"`, `"0X0d"`).
@@ -881,5 +948,49 @@ mod tests {
         assert_eq!(km.cell_for_hw_code(rc(0, 0)), Some((0, 0)));
         assert_eq!(km.cell_for_hw_code(rc(4, 3)), Some((4, 3)));
         assert_eq!(km.cell_for_hw_code(rc(5, 0)), None);
+    }
+
+    #[test]
+    fn delete_custom_keymap_rejects_outside_dir_and_wrong_ext() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("sc6531e_km_del_{nonce}"));
+        let dir = root.join("keymaps");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let outside = root.join("outside.toml");
+        KeymapProfile::preset_mixx().save_to_file(&outside).unwrap();
+        assert!(delete_custom_keymap_in(&outside, &dir).is_err());
+        assert!(outside.is_file(), "outside file must not be deleted");
+
+        let wrong_ext = dir.join("notes.txt");
+        std::fs::write(&wrong_ext, "keep me").unwrap();
+        assert!(delete_custom_keymap_in(&wrong_ext, &dir).is_err());
+        assert!(wrong_ext.is_file(), "non-keymap file must not be deleted");
+
+        let inside = dir.join("custom.json");
+        KeymapProfile::preset_mixx().save_to_file(&inside).unwrap();
+        delete_custom_keymap_in(&inside, &dir).expect("delete valid custom keymap");
+        assert!(!inside.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_keymap_json_requires_explicit_schema() {
+        let sparse = r#"{"name":"S","rows":2,"cols":2,"keys":[{"row":0,"col":0,"label":"OK"}]}"#;
+        let km_s = parse_keymap_json(sparse).expect("parse sparse keys JSON");
+        assert_eq!(km_s.get(0, 0).map(|a| a.label.as_str()), Some("OK"));
+
+        let matrix = serde_json::to_string(&KeymapProfile::empty("M", 2, 2)).unwrap();
+        assert!(parse_keymap_json(&matrix).is_ok(), "parse matrix cells JSON");
+
+        let bogus = r#"{"name":"Bad","rows":2,"cols":2}"#;
+        assert!(
+            parse_keymap_json(bogus).is_err(),
+            "object missing both 'keys' and 'cells' must be rejected"
+        );
     }
 }

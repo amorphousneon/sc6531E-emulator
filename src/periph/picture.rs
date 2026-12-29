@@ -290,7 +290,7 @@ impl BitStream {
 
 /// Split raw entropy bytes on `0xFF+ <marker>` (handling `0xFF 0x00` stuffing
 /// and `RST0..=RST7`). Returns `(parts, starts, ended)`.
-fn split_entropy_parts(raw: &[u8]) -> (Vec<Vec<u8>>, Vec<usize>, bool) {
+fn split_entropy_parts(raw: &[u8], allow_restart: bool) -> (Vec<Vec<u8>>, Vec<usize>, bool) {
     let mut parts = Vec::new();
     let mut starts = vec![0usize];
     let mut ended = false;
@@ -310,16 +310,26 @@ fn split_entropy_parts(raw: &[u8]) -> (Vec<Vec<u8>>, Vec<usize>, bool) {
                 i = j + 1;
                 continue;
             }
-            // Marker found: raw[i..=j].
+            if (0xD0..=0xD7).contains(&m) {
+                if allow_restart {
+                    parts.push(unstuff_ff00(&raw[seg_start..i]));
+                    seg_start = j + 1;
+                    starts.push(seg_start);
+                } else {
+                    // Ignore unexpected RST markers when RESTART is disabled rather
+                    // than splitting the stream and stalling decode.
+                    i = j + 1;
+                    continue;
+                }
+                i = seg_start;
+                continue;
+            }
+            // Non-RST marker ends the entropy segment.
             parts.push(unstuff_ff00(&raw[seg_start..i]));
             seg_start = j + 1;
             starts.push(seg_start);
-            if !(0xD0..=0xD7).contains(&m) {
-                ended = true;
-                break;
-            }
-            i = seg_start;
-            continue;
+            ended = true;
+            break;
         }
         i += 1;
     }
@@ -373,7 +383,7 @@ struct DecodedStream {
 impl DecodedStream {
     fn feed(&mut self, data: &[u8]) {
         self.raw.extend_from_slice(data);
-        let (parts, starts, ended) = split_entropy_parts(&self.raw);
+        let (parts, starts, ended) = split_entropy_parts(&self.raw, self.restart != 0);
         self.parts = parts;
         self.starts = starts;
         self.ended = ended;
@@ -727,6 +737,10 @@ impl PictureMem for NoMem {
     fn write_bytes(&mut self, _addr: u32, _data: &[u8]) {}
 }
 
+/// Maximum pixel count allowed for decoded/converter images (4 Mi pixels) to
+/// prevent guest-driven OOM allocations.
+pub const MAX_PICTURE_PIXELS: usize = 4 * 1024 * 1024;
+
 #[derive(Clone, Debug)]
 pub struct Picture {
     /// Sparse register file, keyed by offset from `BASE` (0..SPAN).
@@ -752,6 +766,8 @@ pub struct Picture {
     mcus_done: u32,
     /// MCU rows currently rendered in `planes`.
     rendered_rows: usize,
+    /// MCU rows already emitted to `OUT_Y/OUT_C` ping-pong buffers.
+    emitted_rows: usize,
     /// `(Y_plane, interleaved_CbCr_plane)` rendered from `stream`.
     planes: Option<(Vec<u8>, Vec<u8>)>,
     /// Free output buffer pair mask (`1` = `OUT_Y/C`, `2` = `OUT_Y2/C2`).
@@ -789,6 +805,7 @@ impl Picture {
             allowed: 0,
             mcus_done: 0,
             rendered_rows: 0,
+            emitted_rows: 0,
             planes: None,
             free: 0,
             last_pair: 0,
@@ -894,11 +911,20 @@ impl Picture {
         self.allowed = 0;
         self.mcus_done = 0;
         self.rendered_rows = 0;
+        self.emitted_rows = 0;
         self.planes = None;
         self.free = 0;
         self.last_pair = 0;
         self.real_mode = false;
         self.regs.insert(PROGRESS, 0);
+        self.regs.remove(&BAND_START);
+        self.regs.remove(&DECODE);
+        self.regs.remove(&BAND_SEL);
+        self.regs.remove(&STREAM_WORDS);
+        self.regs.remove(&STREAM_SKIP);
+        for &off in &PREDICTORS {
+            self.regs.remove(&off);
+        }
     }
 
     fn stream_position(&self) -> (u32, u32) {
@@ -994,6 +1020,7 @@ impl Picture {
                 self.regs.insert(off, val);
                 if val >> 31 != 0 {
                     self.clear_decoder();
+                    self.int_raw &= !(INT_STREAM_USED | INT_BAND | INT_STREAM_BAD);
                 }
                 return;
             }
@@ -1019,7 +1046,11 @@ impl Picture {
                         let before: usize = self.fed.iter().map(Vec::len).sum::<usize>()
                             + self.stream.as_ref().map_or(0, |s| s.raw.len());
                         self.buffer = (bit == 30, buf_addr, before);
-                        let bytes = mem.read_bytes(buf_addr, word_count * 4);
+                        let bytes = if word_count == 0 {
+                            Vec::new()
+                        } else {
+                            mem.read_bytes(buf_addr, word_count.saturating_mul(4))
+                        };
                         self.fed.push(bytes);
                         self.asked_more = false;
                         self.real_mode = true;
@@ -1119,48 +1150,63 @@ impl Picture {
         let shift = self.shift();
         let out_w = (cols as usize * 8 * hb) >> shift;
         let expected_w = (self.reg(SIZE) & 0xFFF) as usize;
-        if out_w < 2 || (expected_w != 0 && out_w != expected_w) {
+        let expected_h = ((self.reg(SIZE) >> 16) & 0xFFF) as usize;
+        let max_pad = (8 * hb).saturating_sub(1);
+        let width_ok = expected_w == 0
+            || out_w == expected_w
+            || (expected_w < out_w && out_w - expected_w <= max_pad);
+        if out_w == 0 || !width_ok {
             return Err("GRID width mismatch with SIZE");
         }
-        let first_row = (self.mcus_done / cols) as usize;
-        let last_row = (self.mcus_done + count).div_ceil(cols) as usize;
-        if last_row > self.rendered_rows {
-            self.render_planes(cols as usize, kind, hb, vb);
+        let next_done = self.mcus_done + count;
+        let complete_rows = (next_done / cols) as usize;
+        if complete_rows > self.rendered_rows {
+            self.render_planes(cols as usize, kind, hb, vb)?;
         }
 
-        let pair = if (self.free & 1) != 0 && !((self.free & 2) != 0 && self.last_pair == 1) {
-            1
-        } else {
-            2
-        };
-        let (y_reg, c_reg) = if pair == 1 {
-            (OUT_Y, OUT_C)
-        } else {
-            (OUT_Y2, OUT_C2)
-        };
-        let band_h = (8 * vb) >> shift;
-        let chroma_h = self.chroma_height(kind);
-        let chroma_row_bytes = out_w * chroma_h;
-        if let Some((y_plane, c_plane)) = &self.planes {
-            let y_start = first_row * band_h * out_w;
-            let y_end = (last_row * band_h * out_w).min(y_plane.len());
-            if y_start < y_end {
-                mem.write_bytes(self.reg(y_reg), &y_plane[y_start..y_end]);
-            }
-            if !c_plane.is_empty() {
-                let c_start = first_row * chroma_row_bytes;
-                let c_end = (last_row * chroma_row_bytes).min(c_plane.len());
-                if c_start < c_end {
-                    mem.write_bytes(self.reg(c_reg), &c_plane[c_start..c_end]);
+        let first_row = self.emitted_rows;
+        let last_row = complete_rows;
+        if last_row > first_row {
+            let pair = if (self.free & 1) != 0 && !((self.free & 2) != 0 && self.last_pair == 1) {
+                1
+            } else {
+                2
+            };
+            let (y_reg, c_reg) = if pair == 1 {
+                (OUT_Y, OUT_C)
+            } else {
+                (OUT_Y2, OUT_C2)
+            };
+            let band_h = (8 * vb) >> shift;
+            let chroma_h = self.chroma_height(kind);
+            let chroma_row_bytes = out_w.div_ceil(2) * 2 * chroma_h;
+            if let Some((y_plane, c_plane)) = &self.planes {
+                let y_limit = if expected_h != 0 {
+                    expected_h.saturating_mul(out_w).min(y_plane.len())
+                } else {
+                    y_plane.len()
+                };
+                let y_start = first_row * band_h * out_w;
+                let y_end = (last_row * band_h * out_w).min(y_limit);
+                if y_start < y_end {
+                    mem.write_bytes(self.reg(y_reg), &y_plane[y_start..y_end]);
+                }
+                if !c_plane.is_empty() {
+                    let c_start = first_row * chroma_row_bytes;
+                    let c_end = (last_row * chroma_row_bytes).min(c_plane.len());
+                    if c_start < c_end {
+                        mem.write_bytes(self.reg(c_reg), &c_plane[c_start..c_end]);
+                    }
                 }
             }
+            self.emitted_rows = last_row;
+            self.free &= !pair;
+            self.last_pair = pair;
+            self.int_raw |= INT_BAND;
         }
-        self.free &= !pair;
-        self.last_pair = pair;
-        self.mcus_done += count;
+        self.mcus_done = next_done;
         self.allowed -= count;
         self.regs.insert(PROGRESS, self.progress());
-        self.int_raw |= INT_BAND;
         Ok(true)
     }
 
@@ -1254,20 +1300,30 @@ impl Picture {
         Ok(true)
     }
 
-    fn render_planes(&mut self, cols: usize, kind: u32, hb: usize, vb: usize) {
+    fn render_planes(
+        &mut self,
+        cols: usize,
+        kind: u32,
+        hb: usize,
+        vb: usize,
+    ) -> Result<(), &'static str> {
         let Some(stream) = &self.stream else {
-            return;
+            return Ok(());
         };
         let rows = stream.mcus.len() / cols;
         if rows == 0 {
-            return;
+            return Ok(());
+        }
+        let full_w = cols.checked_mul(hb).and_then(|v| v.checked_mul(8)).ok_or("plane overflow")?;
+        let full_h = rows.checked_mul(vb).and_then(|v| v.checked_mul(8)).ok_or("plane overflow")?;
+        let y_pixels = full_w.checked_mul(full_h).ok_or("plane overflow")?;
+        if y_pixels > MAX_PICTURE_PIXELS {
+            return Err("decoded image exceeds pixel cap");
         }
         self.rendered_rows = rows;
-        let full_w = cols * hb * 8;
-        let full_h = rows * vb * 8;
         let has_chroma = kind != GRAY_KIND;
 
-        let mut y_full = vec![0u8; full_w * full_h];
+        let mut y_full = vec![0u8; y_pixels];
         let mut cb_full = if has_chroma {
             vec![128u8; cols * rows * 64]
         } else {
@@ -1316,7 +1372,7 @@ impl Picture {
         let c_out = if has_chroma {
             let cw = cols * 8;
             let ch = rows * 8;
-            let target_cw = out_w / 2;
+            let target_cw = out_w.div_ceil(2);
             let target_ch = rows * self.chroma_height(kind);
             let cb_r = box_resize(&cb_full, cw, ch, target_cw, target_ch);
             let cr_r = box_resize(&cr_full, cw, ch, target_cw, target_ch);
@@ -1332,6 +1388,7 @@ impl Picture {
 
         self.planes = Some((y_out, c_out));
         self.decode_count += 1;
+        Ok(())
     }
 
     /// Fallback for status-only unit tests (no bitstream programmed via `START`).
@@ -1393,18 +1450,24 @@ impl Picture {
         let read_h = y + lines;
         let src_img = self.read_converter_input(given, width, read_h, mem);
         let Some(src_img) = src_img else {
+            self.int_raw |= INT_CONVERTED;
             return;
         };
         let cropped = src_img.crop(x, y, w, lines);
 
         let (first, out_img) = if is_slices {
             let whole = if let Some(prev) = self.slice_src.take() {
-                let mut data = prev.data;
-                data.extend_from_slice(&cropped.data);
-                RgbImage {
-                    w: cropped.w,
-                    h: prev.h + cropped.h,
-                    data,
+                if prev.w == cropped.w {
+                    let mut data = prev.data;
+                    data.extend_from_slice(&cropped.data);
+                    RgbImage {
+                        w: cropped.w,
+                        h: prev.h + cropped.h,
+                        data,
+                    }
+                } else {
+                    self.lines = 0;
+                    cropped
                 }
             } else {
                 cropped
@@ -1457,6 +1520,10 @@ impl Picture {
         h: usize,
         mem: &mut dyn PictureMem,
     ) -> Option<RgbImage> {
+        let pixels = w.checked_mul(h)?;
+        if pixels == 0 || pixels > MAX_PICTURE_PIXELS {
+            return None;
+        }
         match given {
             // YCbCr 4:2:2 (0) / YCbCr 4:2:0 (1) / Y only (2) / Y,Cb,Cr 4:2:0 (3)
             0 | 1 | 2 | 3 => {

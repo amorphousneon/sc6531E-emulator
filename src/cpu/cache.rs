@@ -1436,7 +1436,7 @@ impl BlockCache {
 
     #[inline(always)]
     pub(crate) fn index(key: u32) -> usize {
-        (key.wrapping_mul(0x9E37_79B1) >> (32 - 9)) as usize & (BLOCK_CACHE_SIZE - 1)
+        (key.wrapping_mul(0x9E37_79B1) >> (32 - 10)) as usize & (BLOCK_CACHE_SIZE - 1)
     }
 
     #[inline(always)]
@@ -1490,5 +1490,26 @@ pub(crate) fn block_terminator(thumb: bool, op: u64) -> bool {
             ARM_BRANCH => ((op >> OP_COND_SHIFT) & 0xF) == 0xE,
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn block_cache_index_uses_full_table_range() {
+        let mut saw_upper = false;
+        let mut saw_lower = false;
+        for pc in (0x0400_0000u32..0x0401_0000).step_by(4) {
+            let idx = BlockCache::index(pc);
+            assert!(idx < BLOCK_CACHE_SIZE);
+            if idx >= BLOCK_CACHE_SIZE / 2 {
+                saw_upper = true;
+            } else {
+                saw_lower = true;
+            }
+        }
+        assert!(saw_lower && saw_upper, "BlockCache::index must cover slots 512..1023");
     }
 }

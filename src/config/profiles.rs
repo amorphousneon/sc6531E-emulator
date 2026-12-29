@@ -119,8 +119,11 @@ impl ProfileStore {
         Ok(store)
     }
 
-    /// Persist profiles atomically enough for a desktop config file.
+    /// Persist profiles atomically via a sibling temporary file and rename.
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        use std::io::Write;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -129,20 +132,63 @@ impl ProfileStore {
         }
         let text = toml::to_string_pretty(self)
             .map_err(|e| format!("cannot serialize profiles: {e}"))?;
-        std::fs::write(path, text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("profiles.toml");
+        let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
+        let write_res = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        });
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot write {}: {e}", tmp.display()));
+        }
+        if let Err(e) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot replace {}: {e}", path.display()));
+        }
+        Ok(())
+    }
+
+    /// Back up a corrupt `profiles.toml` before falling back to defaults.
+    fn backup_corrupt_file(path: &Path) -> Option<PathBuf> {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("profiles.toml");
+        let backup = path.with_file_name(format!("{file_name}.bak.{secs}"));
+        std::fs::copy(path, &backup).ok().map(|_| backup)
     }
 
     /// Load `path`, creating the two default profiles on first run.
     ///
     /// Returns `(store, warning)` where `warning` is a non-fatal message to
-    /// surface inline in the UI (e.g. a corrupt file fell back to defaults).
+    /// surface inline in the UI (e.g. a corrupt file was backed up and fell back to defaults).
     pub fn load_or_init(path: &Path) -> (Self, Option<String>) {
         match Self::load(path) {
             Ok(store) => (store, None),
             Err(err) => {
                 if path.exists() {
                     let store = Self::default();
-                    (store, Some(format!("{err}; using default profiles")))
+                    let msg = match Self::backup_corrupt_file(path) {
+                        Some(bak) => {
+                            format!("{err}; backed up to {} and using default profiles", bak.display())
+                        }
+                        None => format!("{err}; using default profiles"),
+                    };
+                    (store, Some(msg))
                 } else {
                     let store = Self::default();
                     let warning = store
@@ -318,5 +364,34 @@ mod tests {
             expand_tilde_path(Path::new("relative/fp.bin")),
             PathBuf::from("relative/fp.bin")
         );
+    }
+
+    #[test]
+    fn corrupt_profiles_toml_is_backed_up_and_save_is_atomic() {
+        let dir = temp_file("backup_dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("profiles.toml");
+        std::fs::write(&path, "not valid = [ toml").unwrap();
+
+        let (store, warning) = ProfileStore::load_or_init(&path);
+        assert_eq!(store, ProfileStore::default());
+        assert!(
+            warning.as_deref().is_some_and(|w| w.contains("backed up")),
+            "expected backup warning, got {warning:?}"
+        );
+        let has_backup = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("profiles.toml.bak."));
+        assert!(has_backup, "expected profiles.toml.bak.* backup file");
+
+        store.save(&path).expect("atomic save");
+        let has_tmp = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!has_tmp, "atomic save must not leave temp files");
+        assert_eq!(ProfileStore::load(&path).unwrap(), store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

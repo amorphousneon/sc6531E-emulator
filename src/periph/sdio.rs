@@ -42,6 +42,9 @@ pub const INT_CMD_TIMEOUT: u32 = 1 << 16;
 /// R1 status response indicating `READY_FOR_DATA` in transfer/standby state.
 pub const R1_READY_FOR_DATA: u32 = 0x0000_0900;
 
+/// Maximum single SDMA transfer length (16 MiB cap prevents guest-driven OOM).
+pub const MAX_SDMA_LEN: usize = 16 * 1024 * 1024;
+
 /// DMA side-effect requested by a command write to `REG_XFER_CMD`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SdioAction {
@@ -54,6 +57,11 @@ pub enum SdioAction {
     Write {
         sdma_addr: u32,
         byte_offset: u64,
+        len: usize,
+    },
+    /// Write a zero-filled `SWITCH_FUNC` (CMD6) status buffer to `sdma_addr`.
+    SwitchStatus {
+        sdma_addr: u32,
         len: usize,
     },
 }
@@ -104,13 +112,14 @@ impl Sdio {
     }
 
     /// Write sector bytes into the in-memory image and persist them to `backing_path` if set.
-    pub fn write_sectors(&mut self, byte_offset: u64, data: &[u8]) {
+    /// Returns an I/O error if persisting to disk fails so the bus can surface `INT_ERR`.
+    pub fn write_sectors(&mut self, byte_offset: u64, data: &[u8]) -> io::Result<()> {
         let Some(img) = &mut self.image else {
-            return;
+            return Ok(());
         };
         let start = byte_offset as usize;
         if start >= img.len() {
-            return;
+            return Ok(());
         }
         let copy_len = (img.len() - start).min(data.len());
         let slice = &data[..copy_len];
@@ -132,8 +141,16 @@ impl Sdio {
                     copy_len,
                     path.display()
                 );
+                return Err(e);
             }
         }
+        Ok(())
+    }
+
+    /// Latch `INT_ERR` in `REG_INT_STATUS` (e.g. after a backing-file write failure).
+    pub fn set_error_status(&mut self) {
+        let cur = *self.regs.get(&REG_INT_STATUS).unwrap_or(&0);
+        self.regs.insert(REG_INT_STATUS, cur | INT_ERR);
     }
 
     pub fn has_card(&self) -> bool {
@@ -242,11 +259,14 @@ impl Sdio {
         let raw_count = ((blk_reg >> 16) & 0xFFFF) as usize;
         let blk_count = if raw_count == 0 { 1 } else { raw_count };
         let sdma_addr = *self.regs.get(&REG_SDMA_ADDR).unwrap_or(&0);
+        // In SDHC mode, command argument is always a 512-byte sector address
+        // regardless of the programmed block size.
         let byte_offset = if self.sdhc {
-            (arg as u64) * (blk_size as u64)
+            (arg as u64).saturating_mul(512)
         } else {
             arg as u64
         };
+        let xfer_len = blk_count.saturating_mul(blk_size);
 
         if self.app_cmd && cmd_idx == 41 {
             self.app_cmd = false;
@@ -260,6 +280,10 @@ impl Sdio {
         match cmd_idx {
             // Read Single / Multiple Block
             17 | 18 => {
+                if xfer_len > MAX_SDMA_LEN {
+                    self.regs.insert(REG_INT_STATUS, cur_sts | INT_ERR);
+                    return SdioAction::None;
+                }
                 self.regs.insert(REG_RESP0, R1_READY_FOR_DATA);
                 self.regs.insert(
                     REG_INT_STATUS,
@@ -268,11 +292,15 @@ impl Sdio {
                 SdioAction::Read {
                     sdma_addr,
                     byte_offset,
-                    len: blk_count * blk_size,
+                    len: xfer_len,
                 }
             }
             // Write Single / Multiple Block
             24 | 25 => {
+                if xfer_len > MAX_SDMA_LEN {
+                    self.regs.insert(REG_INT_STATUS, cur_sts | INT_ERR);
+                    return SdioAction::None;
+                }
                 self.regs.insert(REG_RESP0, R1_READY_FOR_DATA);
                 self.regs.insert(
                     REG_INT_STATUS,
@@ -281,7 +309,7 @@ impl Sdio {
                 SdioAction::Write {
                     sdma_addr,
                     byte_offset,
-                    len: blk_count * blk_size,
+                    len: xfer_len,
                 }
             }
             // Stop Transmission / Send Status / Set Blocklen / Switch Function (CMD6 / ACMD6)
@@ -289,11 +317,17 @@ impl Sdio {
                 self.regs.insert(REG_RESP0, R1_READY_FOR_DATA);
                 let mut flags = INT_CMD_COMPLETE;
                 // CMD6 (SWITCH_FUNC) passes a 64-byte status buffer (DATA_PRESENT bit 21).
-                if (val & (1 << 21)) != 0 {
+                let action = if (val & (1 << 21)) != 0 {
                     flags |= INT_XFER_COMPLETE;
-                }
+                    SdioAction::SwitchStatus {
+                        sdma_addr,
+                        len: 64,
+                    }
+                } else {
+                    SdioAction::None
+                };
                 self.regs.insert(REG_INT_STATUS, cur_sts | flags);
-                SdioAction::None
+                action
             }
             // Go Idle State
             0 => {

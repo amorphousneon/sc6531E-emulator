@@ -26,18 +26,30 @@ pub struct Machine {
     pub cpu: Cpu,
     pub bus: Sc6531eBus,
     pub realtime_syst: bool,
+    pub is_stage2: bool,
     pub profile_name: String,
 }
 
 impl Machine {
-    pub fn new(cpu: Cpu, mut bus: Sc6531eBus, realtime_syst: bool, profile_name: impl Into<String>) -> Self {
+    pub fn new(
+        cpu: Cpu,
+        mut bus: Sc6531eBus,
+        realtime_syst: bool,
+        profile_name: impl Into<String>,
+    ) -> Self {
         bus.timer.set_realtime_syst(realtime_syst);
         Self {
             cpu,
             bus,
             realtime_syst,
+            is_stage2: false,
             profile_name: profile_name.into(),
         }
+    }
+
+    pub fn with_stage2(mut self, is_stage2: bool) -> Self {
+        self.is_stage2 = is_stage2;
+        self
     }
 }
 
@@ -207,7 +219,8 @@ pub fn boot_request(req: &BootRequest) -> Result<Machine, String> {
             load_extras(&mut bus, &profile.extra_bins)?;
             let mut cpu = Cpu::new();
             cpu.reset(req.entry.unwrap_or(mem_map::NOR_BASE), mem_map::SRAM_RESET_SP);
-            Ok(Machine::new(cpu, bus, profile.realtime_syst, profile.name.clone()))
+            Ok(Machine::new(cpu, bus, profile.realtime_syst, profile.name.clone())
+                .with_stage2(true))
         }
     }
 }
@@ -277,6 +290,9 @@ fn load_extras(bus: &mut Sc6531eBus, extras: &[(String, std::path::PathBuf)]) ->
 }
 
 /// Spawn the dedicated emulation worker thread.
+///
+/// Wraps execution in `catch_unwind` so panics surface cleanly in
+/// `shared.error` instead of leaving the UI stuck on `"Running"`.
 pub fn spawn_worker(
     ctx: egui::Context,
     rx: Receiver<WorkerCommand>,
@@ -286,8 +302,29 @@ pub fn spawn_worker(
     std::thread::Builder::new()
         .name("sc6531e-emu-worker".to_string())
         .spawn(move || {
-            let mut worker = Worker::new(ctx, rx, shared);
-            worker.run(start);
+            let shared_panic = Arc::clone(&shared);
+            let ctx_panic = ctx.clone();
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let mut worker = Worker::new(ctx, rx, shared);
+                worker.run(start);
+            }));
+            if let Err(payload) = res {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_string()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic".to_string()
+                };
+                if let Ok(mut g) = shared_panic.lock() {
+                    g.error = Some(format!("Emulation worker panicked: {msg}"));
+                    g.halted = true;
+                    g.mips = 0.0;
+                    g.fps = 0.0;
+                    g.frame_seq = g.frame_seq.wrapping_add(1);
+                }
+                ctx_panic.request_repaint();
+            }
         })
 }
 
@@ -357,6 +394,7 @@ impl Worker {
                     Ok(cmd) => {
                         if self.handle_command(cmd) {
                             shutdown = true;
+                            break;
                         }
                     }
                     Err(TryRecvError::Empty) => break,
@@ -419,7 +457,10 @@ impl Worker {
                         steps += executed as u64;
                         if machine.cpu.cp15.take_wfi() {
                             machine.bus.flush_pending_ticks();
-                            if !realtime && machine.bus.timer.syst_cycles_per_ms != 208_000 {
+                            if machine.is_stage2
+                                && !realtime
+                                && machine.bus.timer.syst_cycles_per_ms != 208_000
+                            {
                                 machine.bus.timer.syst_cycles_per_ms = 208_000;
                             }
                             if !machine.bus.irq_pending() && !machine.bus.fiq_pending() {
@@ -483,12 +524,14 @@ impl Worker {
                     Ok(cmd) => {
                         if self.handle_command(cmd) {
                             shutdown = true;
+                            break;
                         }
                         loop {
                             match self.rx.try_recv() {
                                 Ok(cmd) => {
                                     if self.handle_command(cmd) {
                                         shutdown = true;
+                                        break;
                                     }
                                 }
                                 Err(TryRecvError::Empty) => break,
@@ -544,14 +587,15 @@ impl Worker {
             }
             WorkerCommand::SetPaused(paused) => {
                 self.paused = paused;
+                if let Some(machine) = self.machine.as_mut() {
+                    machine.bus.timer.set_realtime_paused(paused);
+                }
                 self.dirty = true;
             }
             WorkerCommand::Reboot(profile) => {
-                self.reset_runtime_state();
                 self.try_boot(&BootRequest::from_profile(profile));
             }
             WorkerCommand::RebootRequest(req) => {
-                self.reset_runtime_state();
                 self.try_boot(&req);
             }
             WorkerCommand::SetPanelLayout(layout) => {

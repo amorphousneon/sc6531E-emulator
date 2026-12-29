@@ -45,11 +45,19 @@ enum KeymapDialog {
     SaveAs(Receiver<DialogPathsResult>),
 }
 
+enum PendingDiscard {
+    NewPreset(KeymapProfile),
+    LoadFile,
+    Close,
+}
+
 /// Interactive `rows × cols` keymap matrix editor window.
 pub struct KeymapEditor {
     draft: KeymapProfile,
     /// Reference matrix used by "Reset cell".
     base: KeymapProfile,
+    /// Last saved or loaded snapshot (used for unsaved-changes confirmation).
+    saved_snapshot: KeymapProfile,
     /// Backing file path on disk (`None` for unsaved or built-in preset clones).
     file_path: Option<PathBuf>,
     selected_cell: Option<(u8, u8)>,
@@ -59,6 +67,7 @@ pub struct KeymapEditor {
     hex_input: String,
     hex_cell: Option<(u8, u8)>,
     pending_dialog: Option<KeymapDialog>,
+    pending_discard: Option<PendingDiscard>,
     status_ok: Option<String>,
     status_err: Option<String>,
     /// Confirm dialog state before deleting a file on disk.
@@ -68,6 +77,7 @@ pub struct KeymapEditor {
 impl KeymapEditor {
     pub fn new(profile: KeymapProfile, file_path: Option<PathBuf>) -> Self {
         let base = profile.clone();
+        let saved_snapshot = profile.clone();
         let selected_cell = Some((0, 0));
         let hex_input = profile
             .get(0, 0)
@@ -77,16 +87,50 @@ impl KeymapEditor {
         Self {
             draft: profile,
             base,
+            saved_snapshot,
             file_path,
             selected_cell,
             capturing: None,
             hex_input,
             hex_cell: selected_cell,
             pending_dialog: None,
+            pending_discard: None,
             status_ok: None,
             status_err: None,
             confirm_delete: false,
         }
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.draft != self.saved_snapshot
+    }
+
+    fn apply_preset(&mut self, preset: KeymapProfile) {
+        let mut cloned = preset.clone();
+        cloned.name = format!("{} (Custom)", preset.name);
+        self.base = preset;
+        self.saved_snapshot = cloned.clone();
+        self.draft = cloned;
+        self.file_path = None;
+        self.selected_cell = Some((0, 0));
+        self.hex_cell = None;
+        self.capturing = None;
+        self.confirm_delete = false;
+        self.pending_discard = None;
+        self.status_ok = Some("Created draft from preset".to_string());
+        self.status_err = None;
+    }
+
+    fn begin_load_dialog(&mut self, ctx: &egui::Context) {
+        self.capturing = None;
+        self.pending_discard = None;
+        let start = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .or_else(|| Some(keymaps_dir()));
+        let rx = pick_keymap_file_async(ctx.clone(), start);
+        self.pending_dialog = Some(KeymapDialog::Load(rx));
     }
 
     pub fn is_capturing(&self) -> bool {
@@ -143,12 +187,14 @@ impl KeymapEditor {
                     match KeymapProfile::load_from_file(&path) {
                         Ok(km) => {
                             self.base = km.clone();
+                            self.saved_snapshot = km.clone();
                             self.draft = km;
                             self.file_path = Some(path.clone());
                             self.selected_cell = Some((0, 0));
                             self.hex_cell = None;
                             self.capturing = None;
                             self.confirm_delete = false;
+                            self.pending_discard = None;
                             self.status_ok = Some(format!("Loaded {}", path.display()));
                             self.status_err = None;
                             result.refresh_custom_list = true;
@@ -178,11 +224,24 @@ impl KeymapEditor {
     }
 
     fn save_to(&mut self, path: PathBuf, result: &mut KeymapEditorResult) {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if KeymapProfile::by_preset_name(stem).is_some() {
+            self.status_err = Some(format!(
+                "Name '{stem}' shadows a built-in preset (sc6531e/ipro/mixx); rename or use Save As…"
+            ));
+            self.status_ok = None;
+            return;
+        }
         match self.draft.save_to_file(&path) {
             Ok(()) => {
                 self.file_path = Some(path.clone());
                 self.base = self.draft.clone();
+                self.saved_snapshot = self.draft.clone();
                 self.confirm_delete = false;
+                self.pending_discard = None;
                 self.status_ok = Some(format!("Saved {}", path.display()));
                 self.status_err = None;
                 result.refresh_custom_list = true;
@@ -279,8 +338,8 @@ impl KeymapEditor {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size([820.0, 620.0])
-            .min_size([660.0, 480.0])
+            .default_size([900.0, 660.0])
+            .min_size([740.0, 540.0])
             .show(ctx, |ui| {
                 // Top metadata + dimension controls.
                 theme::section_card(ui, "Profile", |ui| {
@@ -352,49 +411,54 @@ impl KeymapEditor {
                     });
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(10.0);
 
                 // Action toolbar.
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                     egui::ComboBox::from_id_source("km_new_preset")
                         .selected_text("New from preset…")
                         .show_ui(ui, |ui| {
                             for (_id, preset) in KeymapProfile::built_in_presets() {
                                 if ui.selectable_label(false, &preset.name).clicked() {
-                                    let mut cloned = preset.clone();
-                                    cloned.name = format!("{} (Custom)", preset.name);
-                                    self.base = preset;
-                                    self.draft = cloned;
-                                    self.file_path = None;
-                                    self.selected_cell = Some((0, 0));
-                                    self.hex_cell = None;
-                                    self.capturing = None;
-                                    self.confirm_delete = false;
-                                    self.status_ok = Some("Created draft from preset".to_string());
-                                    self.status_err = None;
+                                    if self.is_dirty() {
+                                        self.pending_discard =
+                                            Some(PendingDiscard::NewPreset(preset));
+                                    } else {
+                                        self.apply_preset(preset);
+                                    }
                                 }
                             }
                         });
                     if ui.add_enabled(!dialog_open, egui::Button::new("Load file…")).clicked() {
-                        self.capturing = None;
-                        let start = self
-                            .file_path
-                            .as_ref()
-                            .and_then(|p| p.parent().map(PathBuf::from))
-                            .or_else(|| Some(keymaps_dir()));
-                        let rx = pick_keymap_file_async(ctx.clone(), start);
-                        self.pending_dialog = Some(KeymapDialog::Load(rx));
+                        if self.is_dirty() {
+                            self.pending_discard = Some(PendingDiscard::LoadFile);
+                        } else {
+                            self.begin_load_dialog(ctx);
+                        }
                     }
                     if ui.add_enabled(!dialog_open, egui::Button::new("Save")).clicked() {
                         self.capturing = None;
-                        let target = self.file_path.clone().unwrap_or_else(|| {
-                            keymaps_dir().join(format!(
-                                "{}.toml",
-                                slugify_keymap_name(&self.draft.name)
-                            ))
-                        });
-                        self.save_to(target, &mut result);
+                        if let Some(existing) = self.file_path.clone() {
+                            self.save_to(existing, &mut result);
+                        } else {
+                            let slug = slugify_keymap_name(&self.draft.name);
+                            let target = keymaps_dir().join(format!("{slug}.toml"));
+                            if KeymapProfile::by_preset_name(&slug).is_some() {
+                                self.status_err = Some(format!(
+                                    "Name '{slug}' shadows a built-in preset (sc6531e/ipro/mixx); rename or use Save As…"
+                                ));
+                                self.status_ok = None;
+                            } else if target.exists() {
+                                self.status_err = Some(format!(
+                                    "{} already exists; rename the keymap or use Save As… to overwrite",
+                                    target.display()
+                                ));
+                                self.status_ok = None;
+                            } else {
+                                self.save_to(target, &mut result);
+                            }
+                        }
                     }
                     if ui.add_enabled(!dialog_open, egui::Button::new("Save As…")).clicked() {
                         self.capturing = None;
@@ -478,18 +542,24 @@ impl KeymapEditor {
                     let _ = theme::info_banner(ui, ok);
                 }
 
-                ui.add_space(6.0);
+                ui.add_space(8.0);
 
-                // Matrix grid (scrollable if large).
-                let grid_h = (ui.available_height() - 148.0).max(180.0);
+                // Matrix grid inside a clean recessed surface.
+                let grid_h = (ui.available_height() - 168.0).max(200.0);
+                egui::Frame::none()
+                    .fill(theme::INPUT_BG)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                    .rounding(Rounding::same(9.0))
+                    .inner_margin(egui::Margin::same(12.0))
+                    .show(ui, |ui| {
                 egui::ScrollArea::both()
                     .id_source("keymap_matrix_scroll")
                     .max_height(grid_h)
                     .show(ui, |ui| {
-                        let cell_w = 88.0_f32;
-                        let cell_h = 58.0_f32;
-                        let row_hdr_w = 28.0_f32;
-                        let gap = 5.0_f32;
+                        let cell_w = 94.0_f32;
+                        let cell_h = 62.0_f32;
+                        let row_hdr_w = 30.0_f32;
+                        let gap = 6.0_f32;
 
                         // Column header row.
                         ui.horizontal(|ui| {
@@ -647,25 +717,29 @@ impl KeymapEditor {
                                     }
                                 }
                             });
-                            ui.add_space(4.0);
+                            ui.add_space(6.0);
                         }
                     });
+                    });
 
-                ui.add_space(6.0);
+                ui.add_space(10.0);
 
-                // Selected cell inspector.
+                // Selected cell inspector (two clean, aligned rows).
                 theme::section_card(ui, "Selected Cell", |ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
                     let Some((r, c)) = self.selected_cell else {
                         ui.label("Click any cell in the grid to inspect or rebind.");
                         return;
                     };
                     let hw_byte = rc(r, c);
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(format!("({r}, {c})  hw=0x{hw_byte:02X}"))
-                                .monospace()
-                                .color(theme::MUTED),
+                        theme::badge(
+                            ui,
+                            format!("({r}, {c}) · 0x{hw_byte:02X}"),
+                            theme::BADGE_INFO_FG,
+                            theme::BADGE_INFO_BG,
                         );
+                        ui.add_space(4.0);
 
                         // Logical action preset dropdown.
                         let current_preset_label = self
@@ -761,21 +835,30 @@ impl KeymapEditor {
                                 if let Some(Some(action)) = self.draft.get_mut(r, c) {
                                     action.sc_code = None;
                                 }
-                            } else if let Ok(code) = parse_hex_u8(trimmed) {
-                                if let Some(Some(action)) = self.draft.get_mut(r, c) {
-                                    action.sc_code = Some(code);
-                                } else {
-                                    self.draft.set(
-                                        r,
-                                        c,
-                                        Some(KeyAction {
-                                            label: default_label_for_sc_code(code),
-                                            sc_code: Some(code),
-                                            host_key: None,
-                                        }),
-                                    );
-                                }
                                 self.status_err = None;
+                            } else {
+                                match parse_hex_u8(trimmed) {
+                                    Ok(code) => {
+                                        if let Some(Some(action)) = self.draft.get_mut(r, c) {
+                                            action.sc_code = Some(code);
+                                        } else {
+                                            self.draft.set(
+                                                r,
+                                                c,
+                                                Some(KeyAction {
+                                                    label: default_label_for_sc_code(code),
+                                                    sc_code: Some(code),
+                                                    host_key: None,
+                                                }),
+                                            );
+                                        }
+                                        self.status_err = None;
+                                    }
+                                    Err(err) => {
+                                        self.status_err = Some(err);
+                                        self.status_ok = None;
+                                    }
+                                }
                             }
                         }
                     });
@@ -815,9 +898,44 @@ impl KeymapEditor {
                         });
                     });
                 });
+                if let Some(pending) = &self.pending_discard {
+                    let msg = match pending {
+                        PendingDiscard::NewPreset(_) => "Discard unsaved changes and load preset?",
+                        PendingDiscard::LoadFile => "Discard unsaved changes and open another file?",
+                        PendingDiscard::Close => "Discard unsaved changes and close the editor?",
+                    };
+                    let mut confirm_discard = false;
+                    let mut cancel_discard = false;
+                    ui.add_space(6.0);
+                    theme::warning_banner(ui, msg);
+                    ui.horizontal(|ui| {
+                        if theme::danger_small_button(ui, "Discard").clicked() {
+                            confirm_discard = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel_discard = true;
+                        }
+                    });
+                    if cancel_discard {
+                        self.pending_discard = None;
+                    } else if confirm_discard {
+                        match self.pending_discard.take() {
+                            Some(PendingDiscard::NewPreset(preset)) => self.apply_preset(preset),
+                            Some(PendingDiscard::LoadFile) => self.begin_load_dialog(ctx),
+                            Some(PendingDiscard::Close) => result.close = true,
+                            None => {}
+                        }
+                    }
+                }
             });
 
-        result.close = !open || close_btn;
+        if (!open || close_btn) && !result.close {
+            if self.is_dirty() {
+                self.pending_discard = Some(PendingDiscard::Close);
+            } else {
+                result.close = true;
+            }
+        }
         result
     }
 }

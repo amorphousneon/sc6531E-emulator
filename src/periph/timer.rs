@@ -59,7 +59,7 @@ struct HwTimer {
     ctrl: u32,
     int_en: bool,
     int_raw: bool,
-    cycle_accum: u32,
+    cycle_accum: u64,
 }
 
 impl HwTimer {
@@ -83,13 +83,13 @@ impl HwTimer {
             self.cycle_accum = 0;
             return;
         }
-        let step = cycles_per_tick.max(1);
-        let accum = self.cycle_accum.saturating_add(cycles);
+        let step = cycles_per_tick.max(1) as u64;
+        let accum = self.cycle_accum.saturating_add(cycles as u64);
         if accum < step {
             self.cycle_accum = accum;
             return;
         }
-        let ticks = accum / step;
+        let ticks = (accum / step).min(u32::MAX as u64) as u32;
         self.cycle_accum = accum % step;
 
         if self.value > ticks {
@@ -158,7 +158,7 @@ impl HwTimer {
         let step = cycles_per_tick.max(1);
         let ticks_left = self.value.max(1);
         let total = (ticks_left as u64).saturating_mul(step as u64);
-        let remaining = total.saturating_sub(self.cycle_accum as u64).max(1);
+        let remaining = total.saturating_sub(self.cycle_accum).max(1);
         Some(remaining.min(u32::MAX as u64) as u32)
     }
 }
@@ -166,7 +166,7 @@ impl HwTimer {
 #[derive(Clone, Debug)]
 pub struct AonTimer {
     free_counter: u32,
-    cycle_accum: u32,
+    cycle_accum: u64,
     pub cycles_per_tick: u32,
 
     timers: [HwTimer; 6],
@@ -175,9 +175,10 @@ pub struct AonTimer {
     syst_ctrl: u32,
     syst_irq_raw: bool,
     syst_ms: u32,
-    syst_accum: u32,
+    syst_accum: u64,
     pub syst_cycles_per_ms: u32,
     use_realtime_syst: bool,
+    realtime_paused: bool,
     realtime_origin: Option<Instant>,
     realtime_base_ms: u32,
 }
@@ -203,6 +204,7 @@ impl AonTimer {
             // Fast cycle-driven default for headless mode / unit tests.
             syst_cycles_per_ms: 2_080,
             use_realtime_syst: false,
+            realtime_paused: false,
             realtime_origin: None,
             realtime_base_ms: 0,
         }
@@ -238,11 +240,30 @@ impl AonTimer {
     /// Enable or disable wall-clock millisecond tracking for `SYST_VALUE` (`+0x300C`).
     pub fn set_realtime_syst(&mut self, enabled: bool) {
         self.use_realtime_syst = enabled;
-        if enabled {
+        if enabled && !self.realtime_paused {
             self.realtime_origin = Some(Instant::now());
             self.realtime_base_ms = self.syst_ms;
         } else {
             self.realtime_origin = None;
+        }
+    }
+
+    /// Pause or resume wall-clock `SYST_VALUE` progression so paused time is not added on resume.
+    pub fn set_realtime_paused(&mut self, paused: bool) {
+        if self.realtime_paused == paused {
+            return;
+        }
+        if paused {
+            self.sync_realtime();
+            self.realtime_paused = true;
+            self.realtime_base_ms = self.syst_ms;
+            self.realtime_origin = None;
+        } else {
+            self.realtime_paused = false;
+            if self.use_realtime_syst {
+                self.realtime_base_ms = self.syst_ms;
+                self.realtime_origin = Some(Instant::now());
+            }
         }
     }
 
@@ -289,10 +310,10 @@ impl AonTimer {
     /// integer divide/modulo whenever the accumulator has not reached the next
     /// timer tick yet.
     pub fn tick(&mut self, cycles: u32) {
-        let free_accum = self.cycle_accum.saturating_add(cycles);
-        let step = self.cycles_per_tick.max(1);
+        let free_accum = self.cycle_accum.saturating_add(cycles as u64);
+        let step = self.cycles_per_tick.max(1) as u64;
         if free_accum >= step {
-            let ticks = free_accum / step;
+            let ticks = (free_accum / step) as u32;
             self.cycle_accum = free_accum % step;
             self.free_counter = self.free_counter.wrapping_add(ticks) & FREE_COUNTER_MASK;
         } else {
@@ -305,10 +326,10 @@ impl AonTimer {
         }
 
         if !self.use_realtime_syst {
-            let syst_accum = self.syst_accum.saturating_add(cycles);
-            let ms_step = self.syst_cycles_per_ms.max(1);
+            let syst_accum = self.syst_accum.saturating_add(cycles as u64);
+            let ms_step = self.syst_cycles_per_ms.max(1) as u64;
             if syst_accum >= ms_step {
-                let ms_ticks = syst_accum / ms_step;
+                let ms_ticks = (syst_accum / ms_step) as u32;
                 self.syst_accum = syst_accum % ms_step;
                 self.advance_syst_to(self.syst_ms.wrapping_add(ms_ticks));
             } else {
@@ -377,11 +398,9 @@ impl AonTimer {
                 let step = self.syst_cycles_per_ms.max(1) as u64;
                 let total = (ms_left as u64)
                     .saturating_mul(step)
-                    .saturating_sub(self.syst_accum as u64)
+                    .saturating_sub(self.syst_accum)
                     .max(1);
                 consider(total.min(u32::MAX as u64) as u32);
-            } else {
-                consider(self.syst_cycles_per_ms.max(1));
             }
         }
 
@@ -398,7 +417,7 @@ impl AonTimer {
         }
         match offset {
             0x3000 => self.syst_alarm,
-            0x3004 => u32::from(self.syst_irq_raw),
+            0x3004 => u32::from(self.syst_irq_raw && (self.syst_ctrl & SYST_CTRL_ALARM_EN) != 0),
             0x3008 => (self.syst_ctrl & !SYST_CTRL_INT_CLR) | (u32::from(self.syst_irq_raw) << 1),
             // Never increment on read: sys_timer_ms() double-reads for equality.
             0x300C => self.syst_ms,
@@ -431,7 +450,7 @@ impl AonTimer {
             0x300C => {
                 self.syst_ms = val;
                 self.realtime_base_ms = val;
-                if self.use_realtime_syst {
+                if self.use_realtime_syst && !self.realtime_paused {
                     self.realtime_origin = Some(Instant::now());
                 }
             }

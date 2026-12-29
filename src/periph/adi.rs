@@ -122,18 +122,25 @@ impl Adi {
             eic_latched: 0,
             eic_armed: 0,
         };
-        // Preload SC1161 ID 0x1161_A000 at 0x8200_1400 (low/high halfwords -> LE u32 = 0x1161_A000)
-        // and mirror high halfword 0x1161 at 0x8200_1404 for 16-bit spaced ID probes.
+        adi.apply_e_defaults();
+        adi
+    }
+
+    fn apply_e_defaults(&mut self) {
         let id = SC1161_CHIP_ID.to_le_bytes();
-        adi.analog[ANA_CHIP_ID_LOW..ANA_CHIP_ID_LOW + 4].copy_from_slice(&id);
-        adi.analog[ANA_CHIP_ID_HIGH..ANA_CHIP_ID_HIGH + 2].copy_from_slice(&id[2..4]);
+        self.analog[ANA_CHIP_ID_LOW..ANA_CHIP_ID_LOW + 4].copy_from_slice(&id);
+        self.analog[ANA_CHIP_ID_HIGH..ANA_CHIP_ID_HIGH + 2].copy_from_slice(&id[2..4]);
         // Keep Stage 1 SC6530/6531-style 0x0000/0x0004 indirect probe working too.
-        adi.analog[0..4].copy_from_slice(&id);
-        adi.analog[4..6].copy_from_slice(&id[2..4]);
+        self.analog[0..4].copy_from_slice(&id);
+        self.analog[4..6].copy_from_slice(&id[2..4]);
+
+        // Clear SC6531BA-shifted RTC defaults when returning to SC6531E.
+        self.write_analog16(0x650, 0);
+        self.write_analog16(0x60C, 0);
 
         // RTC spare register: high byte 0xBB marks time as valid; default day 2023-01-01 (0x20D1).
-        adi.write_analog16(ANA_RTC_SPARE, 0xBB00);
-        adi.write_analog16(ANA_RTC_COUNT_BASE + 0x0C, 0x20D1);
+        self.write_analog16(ANA_RTC_SPARE, 0xBB00);
+        self.write_analog16(ANA_RTC_COUNT_BASE + 0x0C, 0x20D1);
 
         // Default power-on LDO supply registers (from nokia105-emu adi.py).
         for (off, val) in [
@@ -152,10 +159,35 @@ impl Adi {
             (0x480, 0xD2),
             (0x490, 0x3C),
         ] {
-            adi.write_analog16(off, val);
+            self.write_analog16(off, val);
         }
+        // Assert power key (PBINT) on cold boot (per nokia105-emu docs/BOOT.md).
+        self.eic_inputs = EIC_PBINT;
+        self.eic_latched = 0;
+        self.eic_armed = 0;
+    }
 
-        adi
+    fn apply_ba_defaults(&mut self) {
+        // Clear SC6531E LDO defaults (overlapping BA WDG 0x480..=0x4B0) and E-offset RTC preloads.
+        for off in [
+            0x18C, 0x1D0, 0x4A8, 0x4A0, 0x470, 0x498, 0x468, 0x478,
+            0x45C, 0x43C, 0x488, 0x544, 0x444, 0x450, 0x480, 0x490,
+        ] {
+            self.write_analog16(off, 0);
+        }
+        // SC6531BA RTC defaults at 0x600 (shifted +0x480 from SC6531E).
+        self.write_analog16(0x650, 0xBB00);
+        self.write_analog16(0x60C, 0x20D1);
+        // Match 0x76b0..0x76ce halfword order: (read16(0x1000) << 16) | read16(0x1004).
+        self.write_analog16(0x000, (SC1161_CHIP_ID >> 16) as u16);
+        self.write_analog16(0x002, 0);
+        self.write_analog16(0x004, SC1161_CHIP_ID as u16);
+        // SC6531BA PBINT (bit 3) is active-low (0 = pressed, 1 = released).
+        // Match SC6531E cold-boot behavior by asserting PBINT on power-on; Stage 1
+        // callers explicitly invoke `set_power_key(false)` to release it.
+        self.eic_inputs = 0;
+        self.eic_latched = 0;
+        self.eic_armed = 0;
     }
 
     /// SC6531BA/DA shifts the ADI control registers up by `+0x10`.
@@ -283,29 +315,15 @@ impl Adi {
         }
     }
 
-    /// Switch chip variant and fix default analog preloads for SC6531BA.
+    /// Switch chip variant and restore that variant's default analog preloads.
     pub fn set_chip(&mut self, chip: ChipVariant) {
         if self.chip == chip {
             return;
         }
         self.chip = chip;
-        if chip == ChipVariant::Sc6531ba {
-            // Clear SC6531E LDO defaults (overlapping BA WDG 0x480..=0x4B0) and E-offset RTC preloads.
-            for off in [
-                0x18C, 0x1D0, 0x4A8, 0x4A0, 0x470, 0x498, 0x468, 0x478,
-                0x45C, 0x43C, 0x488, 0x544, 0x444, 0x450, 0x480, 0x490,
-            ] {
-                self.write_analog16(off, 0);
-            }
-            // SC6531BA RTC defaults at 0x600 (shifted +0x480 from SC6531E).
-            self.write_analog16(0x650, 0xBB00);
-            self.write_analog16(0x60C, 0x20D1);
-            // Match 0x76b0..0x76ce halfword order: (read16(0x1000) << 16) | read16(0x1004).
-            self.write_analog16(0x000, (SC1161_CHIP_ID >> 16) as u16);
-            self.write_analog16(0x002, 0);
-            self.write_analog16(0x004, SC1161_CHIP_ID as u16);
-            // SC6531BA PBINT (bit 3) is active-low (0 = pressed); charger (bit 2) is active-high.
-            self.eic_inputs = 0;
+        match chip {
+            ChipVariant::Sc6531e => self.apply_e_defaults(),
+            ChipVariant::Sc6531ba => self.apply_ba_defaults(),
         }
     }
 
@@ -432,10 +450,15 @@ impl Adi {
     fn write_analog_with_hooks(&mut self, off: usize, val: u32, is_u32: bool) {
         if is_u32 {
             self.write_analog32(off, val);
+            self.apply_analog_hook(off, val as u16);
+            self.apply_analog_hook(off + 2, (val >> 16) as u16);
         } else {
             self.write_analog16(off, val as u16);
+            self.apply_analog_hook(off, val as u16);
         }
-        let v16 = val as u16;
+    }
+
+    fn apply_analog_hook(&mut self, off: usize, v16: u16) {
         let rtc = self.rtc_base();
         let eic = self.eic_base();
         match off {

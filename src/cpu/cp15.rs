@@ -450,12 +450,18 @@ impl Cp15 {
             // Small page (4 KiB)
             0b10 => {
                 let pa_base = l2 & 0xFFFF_F000;
+                let ap_bits = ((l2 >> 4) & 0xFF) as u8;
+                let a0 = ap_bits & 0b11;
+                // Only cache in the 4 KiB TLB when all four 1 KiB subpages share the same AP.
+                let uniform_ap = ((ap_bits >> 2) & 0b11) == a0
+                    && ((ap_bits >> 4) & 0b11) == a0
+                    && ((ap_bits >> 6) & 0b11) == a0;
                 Ok(TlbEntry {
-                    valid: true,
+                    valid: uniform_ap,
                     va_page,
                     pa_page: pa_base >> 12,
                     domain,
-                    ap_bits: ((l2 >> 4) & 0xFF) as u8,
+                    ap_bits,
                     is_page: true,
                     is_small_subpage: true,
                     is_large_subpage: false,

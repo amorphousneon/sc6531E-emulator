@@ -273,6 +273,7 @@ impl KeySensitivity {
 #[derive(Clone, Debug, Default)]
 pub struct KeyFilter {
     prev_down: HashMap<u8, bool>,
+    emitted_down: HashMap<u8, bool>,
     last_press: HashMap<u8, Instant>,
 }
 
@@ -300,6 +301,7 @@ impl KeyFilter {
             KeySensitivity::Normal => {
                 // Only emit on real transitions (ignores OS auto-repeat events).
                 if down != was_down {
+                    self.emitted_down.insert(code, down);
                     Some(down)
                 } else {
                     None
@@ -313,12 +315,18 @@ impl KeyFilter {
                         .is_none_or(|t| now.duration_since(*t) >= SLOW_MENU_COOLDOWN);
                     if allowed {
                         self.last_press.insert(code, now);
+                        self.emitted_down.insert(code, true);
                         Some(true)
                     } else {
+                        self.emitted_down.insert(code, false);
                         None
                     }
                 } else if !down && was_down {
-                    Some(false)
+                    if self.emitted_down.remove(&code).unwrap_or(false) {
+                        Some(false)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -355,6 +363,7 @@ impl KeyFilter {
     /// Clear tracked host key edges without touching a `Keypad`.
     pub fn clear(&mut self) {
         self.prev_down.clear();
+        self.emitted_down.clear();
         self.last_press.clear();
     }
 
@@ -513,7 +522,38 @@ fn check_readable_file(label: &str, path: &Path) -> Result<(), String> {
         .map_err(|e| format!("{label} {} is unreadable: {e}", resolved.display()))
 }
 
+fn is_valid_extra_slot(name: &str) -> bool {
+    let key = name.trim().to_ascii_lowercase();
+    if matches!(
+        key.as_str(),
+        "" | "sd"
+            | "sd_image"
+            | "sdio"
+            | "sdcard"
+            | "nv"
+            | "psram"
+            | "psram_alias"
+            | "psram_preset"
+            | "preset"
+            | "psram_phys"
+            | "psram_base"
+            | "sram"
+            | "flash"
+            | "nor"
+    ) {
+        return true;
+    }
+    key.strip_prefix("0x")
+        .is_some_and(|hex| !hex.is_empty() && u32::from_str_radix(hex, 16).is_ok())
+}
+
 fn validate_profile_paths(profile: &Profile) -> Result<(), String> {
+    if let Some(spec) = profile.keymap.as_deref()
+        && !spec.trim().is_empty()
+    {
+        KeymapProfile::resolve_spec(spec, profile.chip)
+            .map_err(|e| format!("keymap: {e}"))?;
+    }
     match profile.mode {
         BootMode::Stage1BareMetal => {
             if profile.sdboot1.is_none() && profile.fpmenu_or_fpdoom.is_none() {
@@ -541,6 +581,11 @@ fn validate_profile_paths(profile: &Profile) -> Result<(), String> {
     }
     for (name, path) in &profile.extra_bins {
         if !path.as_os_str().is_empty() {
+            if !is_valid_extra_slot(name) {
+                return Err(format!(
+                    "Unknown extra bin slot '{name}' (use sd, psram, sram, nv, flash, or 0xADDR)"
+                ));
+            }
             check_readable_file(&format!("extra bin '{name}'"), path)?;
         }
     }
@@ -616,6 +661,8 @@ pub struct EmulatorApp {
     // Profile editor state
     show_editor: bool,
     draft_store: ProfileStore,
+    /// Original index in `self.store.profiles` for each `draft_store.profiles` row.
+    editor_store_indices: Vec<Option<usize>>,
     editor_selected: usize,
     editor_error: Option<String>,
     pending_dialog: Option<PendingDialog>,
@@ -639,6 +686,8 @@ pub struct EmulatorApp {
     worker_handle: Option<JoinHandle<()>>,
     shared_frame: Arc<Mutex<FramePacket>>,
     pending_start: Option<PendingStart>,
+    pending_reboot: Option<(u64, KeymapProfile, Option<String>, Option<PathBuf>)>,
+    last_generation: u64,
     worker_spawn_error: Option<String>,
 
     // Cached frame / texture
@@ -735,6 +784,7 @@ impl EmulatorApp {
         };
 
         let draft_store = store.clone();
+        let editor_store_indices = (0..store.profiles.len()).map(Some).collect();
         let editor_selected = store.active;
         Self {
             store,
@@ -744,6 +794,7 @@ impl EmulatorApp {
             notice,
             show_editor: false,
             draft_store,
+            editor_store_indices,
             editor_selected,
             editor_error: None,
             pending_dialog: None,
@@ -761,6 +812,8 @@ impl EmulatorApp {
             worker_handle: None,
             shared_frame: Arc::new(Mutex::new(FramePacket::default())),
             pending_start: Some(pending_start),
+            pending_reboot: None,
+            last_generation: 0,
             worker_spawn_error: None,
             texture: None,
             texture_dirty: true,
@@ -935,6 +988,15 @@ impl EmulatorApp {
         self.virtual_down.clear();
     }
 
+    fn shutdown_worker(&mut self) {
+        if let Some(tx) = self.worker_tx.take() {
+            let _ = tx.send(WorkerCommand::Shutdown);
+        }
+        if let Some(handle) = self.worker_handle.take() {
+            let _ = handle.join();
+        }
+    }
+
     fn apply_keymap_live(
         &mut self,
         keymap: KeymapProfile,
@@ -943,8 +1005,18 @@ impl EmulatorApp {
     ) {
         self.release_all_inputs();
         self.active_keymap = keymap.clone();
-        self.active_keymap_spec = spec;
+        self.active_keymap_spec = spec.clone();
         self.active_keymap_path = path;
+        if self.cli_active {
+            if let Some(p) = &mut self.cli_profile {
+                p.keymap = spec;
+            }
+        } else if let Some(p) = self.store.profiles.get_mut(self.store.active) {
+            p.keymap = spec;
+            if let Err(err) = self.store.save(&self.store_path) {
+                self.notice = Some(format!("Keymap switched live, but failed to save profiles.toml: {err}"));
+            }
+        }
         self.send_cmd(WorkerCommand::SetKeymap(keymap));
     }
 
@@ -975,15 +1047,16 @@ impl EmulatorApp {
 
     fn reboot_with_request(&mut self, req: BootRequest) {
         self.release_all_inputs();
-        self.paused = false;
-        self.last_dpad_orient = Orientation::Deg0;
         self.body_pressed_now.clear();
         self.overlay_error = None;
         let (km, km_path) =
             resolve_active_keymap(req.profile.keymap.as_deref(), req.profile.chip);
-        self.active_keymap = km;
-        self.active_keymap_spec = req.profile.keymap.clone();
-        self.active_keymap_path = km_path;
+        self.pending_reboot = Some((
+            self.last_generation,
+            km,
+            req.profile.keymap.clone(),
+            km_path,
+        ));
         self.send_cmd(WorkerCommand::RebootRequest(req));
         // Re-apply the toolbar panel layout override to the fresh bus.
         if self.layout != PanelLayout::Auto {
@@ -1034,6 +1107,7 @@ impl EmulatorApp {
 
     fn open_profile_editor(&mut self) {
         self.draft_store = self.store.clone();
+        self.editor_store_indices = (0..self.store.profiles.len()).map(Some).collect();
         self.editor_selected = self
             .store
             .active
@@ -1058,8 +1132,12 @@ impl EmulatorApp {
             };
             set_profile_sd_slot(draft, path);
             let name = draft.name.clone();
-            if idx == self.store.active && idx < self.store.profiles.len() {
-                set_profile_sd_slot(&mut self.store.profiles[idx], path);
+            let orig_idx = self.editor_store_indices.get(idx).copied().flatten();
+            if orig_idx == Some(self.store.active)
+                && let Some(store_idx) = orig_idx
+                && let Some(saved) = self.store.profiles.get_mut(store_idx)
+            {
+                set_profile_sd_slot(saved, path);
                 if let Err(err) = self.store.save(&self.store_path) {
                     return Err(format!(
                         "updated profile '{name}' in the editor, but could not save profiles.toml: {err}"
@@ -1071,6 +1149,12 @@ impl EmulatorApp {
                     "attached to profile '{name}' (sd slot; click Save in Edit Profiles & Paths to persist)"
                 ))
             }
+        } else if self.cli_active
+            && let Some(cli_profile) = self.cli_profile.as_mut()
+        {
+            set_profile_sd_slot(cli_profile, path);
+            let name = cli_profile.name.clone();
+            Ok(format!("attached to running CLI profile '{name}' (sd slot)"))
         } else {
             if self.store.profiles.is_empty() {
                 return Err("No profile is available to attach the SD image".to_string());
@@ -1204,6 +1288,25 @@ impl EmulatorApp {
 
     fn persist_draft(&mut self, set_selected_active: bool) -> bool {
         let mut candidate = self.draft_store.clone();
+        for p in &mut candidate.profiles {
+            if let Some(path) = &mut p.sdboot1 {
+                let t = path.to_string_lossy().trim().to_string();
+                *path = PathBuf::from(t);
+            }
+            if let Some(path) = &mut p.fpmenu_or_fpdoom {
+                let t = path.to_string_lossy().trim().to_string();
+                *path = PathBuf::from(t);
+            }
+            if let Some(path) = &mut p.flash_bin {
+                let t = path.to_string_lossy().trim().to_string();
+                *path = PathBuf::from(t);
+            }
+            for (name, path) in &mut p.extra_bins {
+                *name = name.trim().to_string();
+                let t = path.to_string_lossy().trim().to_string();
+                *path = PathBuf::from(t);
+            }
+        }
         candidate.clamp_active();
         if set_selected_active {
             if candidate.profiles.is_empty() {
@@ -1217,6 +1320,7 @@ impl EmulatorApp {
                 self.draft_store = candidate.clone();
                 self.store = candidate;
                 self.store.clamp_active();
+                self.editor_store_indices = (0..self.store.profiles.len()).map(Some).collect();
                 self.editor_error = None;
                 self.notice = None;
                 true
@@ -1230,6 +1334,7 @@ impl EmulatorApp {
 
     fn consume_frame(&mut self) {
         let (
+            generation,
             pixel_seq,
             fb_w,
             fb_h,
@@ -1250,6 +1355,7 @@ impl EmulatorApp {
                 None
             };
             (
+                g.generation,
                 g.pixel_seq,
                 g.fb_w,
                 g.fb_h,
@@ -1263,6 +1369,24 @@ impl EmulatorApp {
                 pixels,
             )
         };
+
+        if generation != self.last_generation {
+            self.last_generation = generation;
+            if let Some((base_gen, km, spec, path)) = self.pending_reboot.take()
+                && generation != base_gen
+            {
+                self.active_keymap = km;
+                self.active_keymap_spec = spec;
+                self.active_keymap_path = path;
+                self.paused = false;
+                self.last_dpad_orient = Orientation::Deg0;
+            }
+        } else if error.is_some()
+            && self.pending_reboot.is_some()
+        {
+            // Reboot failed: keep running VM's active keymap/pause/orientation untouched.
+            self.pending_reboot = None;
+        }
 
         if let Some(pixels) = pixels {
             self.src_rgba = pixels;
@@ -1284,6 +1408,11 @@ impl EmulatorApp {
         self.hud_key = key_code_now;
         self.frame_error = error;
         self.frame_profile_name = profile_name;
+        if self.frame_error.is_none()
+            && self.worker_handle.as_ref().is_some_and(|h| h.is_finished())
+        {
+            self.frame_error = Some("Emulation worker thread stopped unexpectedly".to_string());
+        }
     }
 
     fn refresh_texture(&mut self, ctx: &egui::Context) -> egui::TextureId {
@@ -1340,16 +1469,36 @@ impl EmulatorApp {
         let now = Instant::now();
         let mode = self.sensitivity;
 
-        // 1. Raw matrix keyboard events (exact `(col << 4) | row` from active KeymapProfile).
+        // 1. Unified matrix key state: merge physical keyboard raw codes with
+        // mapped virtual body buttons so releasing one source never prematurely
+        // releases a matrix coordinate still held by the other.
+        let mut combined_raw_down: Vec<u8> = keyboard_raw_down.to_vec();
+        for &code in virtual_now {
+            if code == KEY_POWER {
+                continue;
+            }
+            let hw = if crate::config::canonical_to_sc_code(code).is_some() {
+                match self.active_keymap.map_canonical_key(code) {
+                    Some(mapped) => mapped,
+                    None => continue,
+                }
+            } else {
+                crate::periph::keypad::map_key_for_chip(self.current_chip(), code)
+            };
+            if !combined_raw_down.contains(&hw) {
+                combined_raw_down.push(hw);
+            }
+        }
+
         let mut all_raw_codes: Vec<u8> = self.prev_raw_hw_down.clone();
-        for &hw in keyboard_raw_down {
+        for &hw in &combined_raw_down {
             if !all_raw_codes.contains(&hw) {
                 all_raw_codes.push(hw);
             }
         }
         let mut next_raw_down = Vec::new();
         for &hw_code in &all_raw_codes {
-            let down = keyboard_raw_down.contains(&hw_code);
+            let down = combined_raw_down.contains(&hw_code);
             if down {
                 next_raw_down.push(hw_code);
             }
@@ -1370,16 +1519,23 @@ impl EmulatorApp {
         }
         self.prev_raw_hw_down = next_raw_down;
 
-        // 2. On-screen phone body clicks + default Power key (canonical codes remapped by bus).
-        for &code in BODY_KEY_CODES {
-            let down = virtual_now.contains(&code) || (code == KEY_POWER && power_down);
-            if let Some(pressed) = self.key_filter.shape_event(code, down, mode, now) {
-                if mode == KeySensitivity::TapOnly && pressed {
-                    self.send_cmd(WorkerCommand::KeyEvent { code, pressed: true });
-                    self.send_cmd(WorkerCommand::KeyEvent { code, pressed: false });
-                } else {
-                    self.send_cmd(WorkerCommand::KeyEvent { code, pressed });
-                }
+        // 2. Power key (routed separately to PMIC PBINT on the worker).
+        let pwr_held = power_down || virtual_now.contains(&KEY_POWER);
+        if let Some(pressed) = self.key_filter.shape_event(KEY_POWER, pwr_held, mode, now) {
+            if mode == KeySensitivity::TapOnly && pressed {
+                self.send_cmd(WorkerCommand::KeyEvent {
+                    code: KEY_POWER,
+                    pressed: true,
+                });
+                self.send_cmd(WorkerCommand::KeyEvent {
+                    code: KEY_POWER,
+                    pressed: false,
+                });
+            } else {
+                self.send_cmd(WorkerCommand::KeyEvent {
+                    code: KEY_POWER,
+                    pressed,
+                });
             }
         }
     }
@@ -1414,8 +1570,8 @@ impl EmulatorApp {
             .open(&mut open)
             .collapsible(false)
             .resizable(true)
-            .default_size([760.0, 560.0])
-            .min_size([680.0, 460.0])
+            .default_size([820.0, 620.0])
+            .min_size([720.0, 500.0])
             .show(ctx, |ui| {
                 let draft = &mut self.draft_store;
                 if draft.profiles.is_empty() {
@@ -1471,6 +1627,7 @@ impl EmulatorApp {
                                 let mut p = Profile::default_stage2();
                                 p.name = format!("New Profile {}", draft.profiles.len() + 1);
                                 draft.profiles.push(p);
+                                self.editor_store_indices.push(None);
                                 selected = draft.profiles.len() - 1;
                             }
                             if ui
@@ -1481,6 +1638,7 @@ impl EmulatorApp {
                                 let mut copy = src;
                                 copy.name = format!("{} Copy", copy.name);
                                 draft.profiles.push(copy);
+                                self.editor_store_indices.push(None);
                                 selected = draft.profiles.len() - 1;
                             }
                         });
@@ -1493,7 +1651,10 @@ impl EmulatorApp {
                             .inner
                             .clicked();
                         if delete_clicked {
-                            draft.profiles.remove(selected);
+                            delete_profile_at(draft, selected);
+                            if selected < self.editor_store_indices.len() {
+                                self.editor_store_indices.remove(selected);
+                            }
                             selected = selected.min(draft.profiles.len() - 1);
                         }
                         ui.add_space(4.0);
@@ -1700,77 +1861,88 @@ impl EmulatorApp {
 
                                     ui.add_space(8.0);
                                     theme::section_card(ui, "Options", |ui| {
-                                        ui.checkbox(
-                                            &mut profile.realtime_syst,
-                                            "Realtime SYST (wall-clock 1 kHz timer)",
-                                        );
-                                        ui.checkbox(&mut profile.show_body, "Show phone body");
+                                        ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
                                         ui.horizontal(|ui| {
-                                            ui.label("Chip:");
-                                            ui.radio_value(
-                                                &mut profile.chip,
-                                                ChipVariant::Sc6531e,
-                                                "SC6531E",
+                                            ui.checkbox(
+                                                &mut profile.realtime_syst,
+                                                "Realtime SYST (wall-clock 1 kHz)",
                                             );
-                                            ui.radio_value(
-                                                &mut profile.chip,
-                                                ChipVariant::Sc6531ba,
-                                                "SC6531BA / DA",
-                                            );
+                                            ui.add_space(12.0);
+                                            ui.checkbox(&mut profile.show_body, "Show phone body");
                                         });
-                                        ui.horizontal(|ui| {
-                                            ui.label("Keymap:");
-                                            let selected_text = profile
-                                                .keymap
-                                                .as_deref()
-                                                .and_then(|spec| {
-                                                    KeymapProfile::by_preset_name(spec)
-                                                        .map(|p| p.name)
-                                                        .or_else(|| {
-                                                            Path::new(spec)
-                                                                .file_stem()
-                                                                .map(|s| s.to_string_lossy().into_owned())
-                                                        })
-                                                })
-                                                .unwrap_or_else(|| "Auto (chip default)".to_string());
-                                            egui::ComboBox::from_id_source("profile_keymap_select")
-                                                .selected_text(selected_text)
-                                                .width(200.0)
-                                                .show_ui(ui, |ui| {
-                                                    if ui
-                                                        .selectable_label(
-                                                            profile.keymap.is_none(),
-                                                            "Auto (chip default)",
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        profile.keymap = None;
-                                                    }
-                                                    ui.separator();
-                                                    for (id, preset) in KeymapProfile::built_in_presets() {
-                                                        let sel = profile
-                                                            .keymap
-                                                            .as_deref()
-                                                            .is_some_and(|s| s.eq_ignore_ascii_case(id));
+                                        ui.separator();
+                                        egui::Grid::new("profile_options_grid")
+                                            .num_columns(2)
+                                            .spacing([14.0, 8.0])
+                                            .show(ui, |ui| {
+                                                ui.label(RichText::new("Chip").color(theme::MUTED));
+                                                ui.horizontal(|ui| {
+                                                    ui.radio_value(
+                                                        &mut profile.chip,
+                                                        ChipVariant::Sc6531e,
+                                                        "SC6531E",
+                                                    );
+                                                    ui.radio_value(
+                                                        &mut profile.chip,
+                                                        ChipVariant::Sc6531ba,
+                                                        "SC6531BA / DA",
+                                                    );
+                                                });
+                                                ui.end_row();
+
+                                                ui.label(RichText::new("Keymap").color(theme::MUTED));
+                                                let selected_text = profile
+                                                    .keymap
+                                                    .as_deref()
+                                                    .and_then(|spec| {
+                                                        KeymapProfile::by_preset_name(spec)
+                                                            .map(|p| p.name)
+                                                            .or_else(|| {
+                                                                Path::new(spec)
+                                                                    .file_stem()
+                                                                    .map(|s| s.to_string_lossy().into_owned())
+                                                            })
+                                                    })
+                                                    .unwrap_or_else(|| "Auto (chip default)".to_string());
+                                                egui::ComboBox::from_id_source("profile_keymap_select")
+                                                    .selected_text(selected_text)
+                                                    .width(230.0)
+                                                    .show_ui(ui, |ui| {
                                                         if ui
-                                                            .selectable_label(sel, &preset.name)
+                                                            .selectable_label(
+                                                                profile.keymap.is_none(),
+                                                                "Auto (chip default)",
+                                                            )
                                                             .clicked()
                                                         {
-                                                            profile.keymap = Some(id.to_string());
+                                                            profile.keymap = None;
                                                         }
-                                                    }
-                                                    if !custom_keymaps_snapshot.is_empty() {
                                                         ui.separator();
-                                                        for (path, km) in &custom_keymaps_snapshot {
-                                                            let ps = path.to_string_lossy().into_owned();
-                                                            let sel = profile.keymap.as_deref() == Some(ps.as_str());
-                                                            if ui.selectable_label(sel, &km.name).clicked() {
-                                                                profile.keymap = Some(ps);
+                                                        for (id, preset) in KeymapProfile::built_in_presets() {
+                                                            let sel = profile
+                                                                .keymap
+                                                                .as_deref()
+                                                                .is_some_and(|s| s.eq_ignore_ascii_case(id));
+                                                            if ui
+                                                                .selectable_label(sel, &preset.name)
+                                                                .clicked()
+                                                            {
+                                                                profile.keymap = Some(id.to_string());
                                                             }
                                                         }
-                                                    }
-                                                });
-                                        });
+                                                        if !custom_keymaps_snapshot.is_empty() {
+                                                            ui.separator();
+                                                            for (path, km) in &custom_keymaps_snapshot {
+                                                                let ps = path.to_string_lossy().into_owned();
+                                                                let sel = profile.keymap.as_deref() == Some(ps.as_str());
+                                                                if ui.selectable_label(sel, &km.name).clicked() {
+                                                                    profile.keymap = Some(ps);
+                                                                }
+                                                            }
+                                                        }
+                                                    });
+                                                ui.end_row();
+                                            });
                                     });
                                 }
                             });
@@ -2051,11 +2223,10 @@ fn opt_path_row(ui: &mut egui::Ui, label: &str, value: &mut Option<PathBuf>) -> 
                 .hint_text("/path/to/file.bin"),
         );
         if resp.changed() {
-            let trimmed = text.trim();
-            *value = if trimmed.is_empty() {
+            *value = if text.is_empty() {
                 None
             } else {
-                Some(PathBuf::from(trimmed))
+                Some(PathBuf::from(&text))
             };
         }
         if let Some(p) = value.as_ref() {
@@ -2113,11 +2284,10 @@ fn extra_bin_row(ui: &mut egui::Ui, name: &mut String, path: &mut PathBuf) -> (b
                     .hint_text("/path/to/extra.bin"),
             );
             if resp.changed() {
-                let trimmed = text.trim();
-                *path = if trimmed.is_empty() {
+                *path = if text.is_empty() {
                     PathBuf::new()
                 } else {
-                    PathBuf::from(trimmed)
+                    PathBuf::from(&text)
                 };
             }
             if !path.as_os_str().is_empty() {
@@ -2221,185 +2391,186 @@ impl eframe::App for EmulatorApp {
         let fb_w = self.frame_fb_w;
         let fb_h = self.frame_fb_h;
 
-        let toolbar_frame = egui::Frame::none()
+        // Two clean, non-overlapping header bands:
+        // 1) Primary bar: Profile selector + Paths/SD on left; Pause/Reset + Body toggle on right.
+        // 2) Utility sub-strip: Keymap picker + Edit Keys on left; Display/Input pills on right.
+        let main_bar_frame = egui::Frame::none()
             .fill(theme::PANEL)
-            .inner_margin(egui::Margin::symmetric(12.0, 8.0))
+            .inner_margin(egui::Margin::symmetric(16.0, 9.0))
             .stroke(Stroke::new(1.0_f32, theme::BORDER));
 
         egui::TopBottomPanel::top("controls")
-            .frame(toolbar_frame)
+            .frame(main_bar_frame)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 0.0);
+                ui.horizontal(|ui| {
+                    // Left group: Profile + quick tools.
+                    theme::group_label(ui, "PROFILE");
+                    egui::ComboBox::from_id_source("profile_switcher")
+                        .selected_text(RichText::new(combo_label.as_str()).color(theme::TEXT))
+                        .width(210.0)
+                        .show_ui(ui, |ui| {
+                            let active_idx = self.store.active;
+                            for (idx, p) in self.store.profiles.iter().enumerate() {
+                                let label = format!("{} ({})", p.name, p.mode.label());
+                                if ui
+                                    .selectable_label(
+                                        idx == active_idx && !self.cli_active,
+                                        label,
+                                    )
+                                    .clicked()
+                                {
+                                    switch_to = Some(idx);
+                                }
+                            }
+                        });
+                    if ui
+                        .button("Paths…")
+                        .on_hover_text("Edit boot profiles and binary paths")
+                        .clicked()
+                    {
+                        open_editor = true;
+                    }
+                    if ui
+                        .button("SD Image…")
+                        .on_hover_text("Create or edit a FAT32 SD card image")
+                        .clicked()
+                    {
+                        open_sd_editor = true;
+                    }
+
+                    // Right group: playback + Body toggle pinned cleanly.
+                    ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let body_label = if show_body { "Body: ON" } else { "Body: OFF" };
+                        if theme::accent_toggle_button(ui, body_label, show_body)
+                            .on_hover_text("Show or hide the clickable phone body")
+                            .clicked()
+                        {
+                            toggle_body = true;
+                        }
+                        ui.separator();
+                        if ui
+                            .button("Reset")
+                            .on_hover_text("Reboot the active profile")
+                            .clicked()
+                        {
+                            do_reset = true;
+                        }
+                        if ui.button(paused_label).clicked() {
+                            toggle_pause = true;
+                        }
+                    });
+                });
+            });
+
+        let subbar_frame = egui::Frame::none()
+            .fill(theme::SUBBAR)
+            .inner_margin(egui::Margin::symmetric(16.0, 7.0))
+            .stroke(Stroke::new(1.0_f32, theme::BORDER));
+
+        egui::TopBottomPanel::top("utility_bar")
+            .frame(subbar_frame)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                let row_h = 30.0_f32;
-                ui.horizontal_top(|ui| {
-                    let total_w = ui.available_width();
-                    let gap = ui.spacing().item_spacing.x;
-                    let body_w = 104.0_f32.min((total_w * 0.3).max(84.0));
-                    let left_w = (total_w - body_w - gap).max(140.0);
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(left_w, row_h),
-                        Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
-                        |ui| {
-                            ui.set_min_width(left_w);
-                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new("Profile").small().color(theme::MUTED),
-                                )
-                                .selectable(false),
-                            );
-                            egui::ComboBox::from_id_source("profile_switcher")
-                                .selected_text(
-                                    RichText::new(combo_label.as_str()).color(theme::TEXT),
-                                )
-                                .width(180.0)
-                                .show_ui(ui, |ui| {
-                                    let active_idx = self.store.active;
-                                    for (idx, p) in self.store.profiles.iter().enumerate() {
-                                        let label =
-                                            format!("{} ({})", p.name, p.mode.label());
-                                        if ui
-                                            .selectable_label(
-                                                idx == active_idx && !self.cli_active,
-                                                label,
-                                            )
-                                            .clicked()
-                                        {
-                                            switch_to = Some(idx);
-                                        }
-                                    }
-                                });
-                            if ui
-                                .button("Edit Paths…")
-                                .on_hover_text("Edit boot profiles and binary paths")
-                                .clicked()
-                            {
-                                open_editor = true;
+                let km_label = if self.active_keymap.name.chars().count() > 22 {
+                    let mut s: String = self.active_keymap.name.chars().take(21).collect();
+                    s.push('…');
+                    s
+                } else {
+                    self.active_keymap.name.clone()
+                };
+                ui.horizontal_wrapped(|ui| {
+                    // Input / Keymap group.
+                    theme::group_label(ui, "KEYMAP");
+                    egui::ComboBox::from_id_source("keymap_switcher")
+                        .selected_text(RichText::new(km_label).color(theme::TEXT))
+                        .width(168.0)
+                        .show_ui(ui, |ui| {
+                            for (id, preset) in KeymapProfile::built_in_presets() {
+                                let is_active = self.active_keymap_path.is_none()
+                                    && self.active_keymap.name == preset.name;
+                                if ui.selectable_label(is_active, &preset.name).clicked() {
+                                    switch_keymap = Some((preset, Some(id.to_string()), None));
+                                }
                             }
-                            if ui
-                                .button("SD Image…")
-                                .on_hover_text("Create or edit a FAT32 SD card image")
-                                .clicked()
-                            {
-                                open_sd_editor = true;
+                            if !self.custom_keymaps.is_empty() {
+                                ui.separator();
+                                for (path, km) in &self.custom_keymaps {
+                                    let is_active = self.active_keymap_path.as_deref()
+                                        == Some(path.as_path());
+                                    if ui.selectable_label(is_active, &km.name).clicked() {
+                                        switch_keymap = Some((
+                                            km.clone(),
+                                            Some(path.to_string_lossy().into_owned()),
+                                            Some(path.clone()),
+                                        ));
+                                    }
+                                }
                             }
                             ui.separator();
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new("Keymap").small().color(theme::MUTED),
-                                )
-                                .selectable(false),
-                            );
-                            let km_label = if self.active_keymap.name.chars().count() > 20 {
-                                let mut s: String =
-                                    self.active_keymap.name.chars().take(19).collect();
-                                s.push('…');
-                                s
-                            } else {
-                                self.active_keymap.name.clone()
-                            };
-                            egui::ComboBox::from_id_source("keymap_switcher")
-                                .selected_text(RichText::new(km_label).color(theme::TEXT))
-                                .width(156.0)
-                                .show_ui(ui, |ui| {
-                                    for (id, preset) in KeymapProfile::built_in_presets() {
-                                        let is_active = self.active_keymap_path.is_none()
-                                            && self.active_keymap.name == preset.name;
-                                        if ui
-                                            .selectable_label(is_active, &preset.name)
-                                            .clicked()
-                                        {
-                                            switch_keymap = Some((preset, Some(id.to_string()), None));
-                                        }
-                                    }
-                                    if !self.custom_keymaps.is_empty() {
-                                        ui.separator();
-                                        for (path, km) in &self.custom_keymaps {
-                                            let is_active = self.active_keymap_path.as_deref()
-                                                == Some(path.as_path());
-                                            if ui.selectable_label(is_active, &km.name).clicked() {
-                                                switch_keymap = Some((
-                                                    km.clone(),
-                                                    Some(path.to_string_lossy().into_owned()),
-                                                    Some(path.clone()),
-                                                ));
-                                            }
-                                        }
-                                    }
-                                    ui.separator();
-                                    if ui.selectable_label(false, "Edit / New Custom…").clicked() {
-                                        open_keymap_editor = true;
-                                    }
-                                });
-                            if ui
-                                .button("Edit Keys…")
-                                .on_hover_text("Open custom keymap matrix editor (live hot-reload)")
-                                .clicked()
-                            {
+                            if ui.selectable_label(false, "Edit / New Custom…").clicked() {
                                 open_keymap_editor = true;
                             }
-                            ui.separator();
-                            if ui.button(paused_label).clicked() {
-                                toggle_pause = true;
-                            }
-                            if ui
-                                .button("Reset")
-                                .on_hover_text("Reboot the active profile")
-                                .clicked()
-                            {
-                                do_reset = true;
-                            }
-                        },
-                    );
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(body_w, row_h),
-                        Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            let body_label = if show_body {
-                                "Body: ON"
-                            } else {
-                                "Body: OFF"
-                            };
-                            if theme::accent_toggle_button(ui, body_label, show_body)
-                                .on_hover_text("Show phone body")
-                                .clicked()
-                            {
-                                toggle_body = true;
-                            }
-                        },
-                    );
-                });
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        });
                     if ui
-                        .button(format!("Rotate: {}", self.orientation.label()))
-                        .on_hover_text("Rotate display (F2)")
+                        .add(egui::Button::new("Edit Keys…").small().min_size(Vec2::new(0.0, 26.0)))
+                        .on_hover_text("Open custom keymap matrix editor (live hot-reload)")
                         .clicked()
+                    {
+                        open_keymap_editor = true;
+                    }
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    // Display & input mode pills.
+                    theme::group_label(ui, "VIEW");
+                    if theme::pill_toggle(
+                        ui,
+                        format!("Rotate: {}", self.orientation.label()),
+                        self.orientation != Orientation::Deg0,
+                    )
+                    .on_hover_text("Rotate display (F2)")
+                    .clicked()
                     {
                         cycle_rot_btn = true;
                     }
-                    if ui
-                        .button(format!("Layout: {} ({}×{})", mode_label, fb_w, fb_h))
-                        .on_hover_text("Panel layout override (F3)")
-                        .clicked()
+                    if theme::pill_toggle(
+                        ui,
+                        format!("{mode_label} · {fb_w}×{fb_h}"),
+                        self.layout != PanelLayout::Auto,
+                    )
+                    .on_hover_text("Panel layout override (F3)")
+                    .clicked()
                     {
                         cycle_layout_btn = true;
                     }
-                    if ui
-                        .button(format!(
-                            "KeyRot: {} ({})",
-                            self.key_rot.label(),
-                            self.last_dpad_orient.label()
-                        ))
-                        .on_hover_text("D-pad rotation (F4)")
-                        .clicked()
+                    if theme::pill_toggle(
+                        ui,
+                        format!(
+                            "D-Pad: {}",
+                            if self.key_rot == KeyRotation::Auto {
+                                format!("Auto ({})", self.last_dpad_orient.label())
+                            } else {
+                                self.key_rot.label().to_string()
+                            }
+                        ),
+                        self.key_rot != KeyRotation::Auto,
+                    )
+                    .on_hover_text("D-pad rotation (F4)")
+                    .clicked()
                     {
                         cycle_key_rot_btn = true;
                     }
-                    if ui
-                        .button(format!("Keys: {}", self.sensitivity.label()))
-                        .on_hover_text("Keypad input sensitivity mode")
-                        .clicked()
+                    if theme::pill_toggle(
+                        ui,
+                        format!("Keys: {}", self.sensitivity.label()),
+                        self.sensitivity != KeySensitivity::Normal,
+                    )
+                    .on_hover_text("Keypad input sensitivity mode")
+                    .clicked()
                     {
                         cycle_sens_btn = true;
                     }
@@ -2499,69 +2670,66 @@ impl eframe::App for EmulatorApp {
             out_dims.0 as f32 / out_dims.1.max(1) as f32
         };
 
-        // Slim monospace telemetry status bar with hover/wide key hints.
+        // Clean segmented telemetry status bar with run-state dot and spaced metrics.
         let status_frame = egui::Frame::none()
-            .fill(theme::PANEL)
-            .inner_margin(egui::Margin::symmetric(12.0, 4.0))
+            .fill(theme::SUBBAR)
+            .inner_margin(egui::Margin::symmetric(16.0, 6.0))
             .stroke(Stroke::new(1.0_f32, theme::BORDER));
-        let profile_tag = if self.cli_active { "CLI" } else { "Profile" };
+        let profile_tag = if self.cli_active { "CLI" } else { "PROFILE" };
         let profile_part = if self.frame_profile_name.is_empty() {
-            format!("{profile_tag}: {selected_label}")
+            selected_label.clone()
         } else {
-            format!("{profile_tag}: {selected_label} ({})", self.frame_profile_name)
+            self.frame_profile_name.clone()
         };
         let telemetry = format!(
-            "{:.1} MIPS · {:.0} FPS · PC 0x{:08X} · Key 0x{:02X} · {}",
-            self.display_mips, self.display_fps, self.hud_pc, self.hud_key, profile_part
+            "{:.1} MIPS · {:.0} FPS · PC 0x{:08X} · KEY 0x{:02X} · {profile_part}",
+            self.display_mips, self.display_fps, self.hud_pc, self.hud_key
         );
-        let compact_hints = "F2 Rot · F3 Layout · F4 KeyRot · Arrows · Z/X Soft";
-        let full_hints = "F2 Rotate · F3 Layout · F4 KeyRot\nArrows D-pad · Enter OK · Z/X Soft Left/Right\nC Dial · Backspace End/Power · 0-9 Digits · - Star · = Hash";
+        let (state_color, state_label) = if self.paused {
+            (theme::WARNING, "Paused")
+        } else if self.frame_error.is_some() || self.worker_spawn_error.is_some() {
+            (theme::DANGER, "Error")
+        } else {
+            (theme::SUCCESS, "Running")
+        };
+        let compact_hints = "F2 Rot  ·  F3 Layout  ·  F4 D-Pad  ·  Arrows  ·  Z/X Soft";
+        let full_hints = "F2 Rotate · F3 Layout · F4 D-Pad\nArrows D-pad · Enter OK · Z/X Soft Left/Right\nC Dial · Backspace End/Power · 0-9 Digits · - Star · = Hash";
         let status_panel = egui::TopBottomPanel::bottom("status")
             .frame(status_frame)
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 2.0);
+                ui.spacing_mut().item_spacing = Vec2::new(12.0, 0.0);
                 ui.spacing_mut().interact_size.y = 18.0;
-                let full_w = ui.available_width();
-                let show_hints = full_w >= 920.0;
-                let hint_galley = if show_hints {
-                    Some(ui.fonts(|f| {
-                        f.layout_no_wrap(
-                            compact_hints.to_string(),
-                            FontId::monospace(10.0),
-                            theme::MUTED,
-                        )
-                    }))
-                } else {
-                    None
-                };
-                let hint_w = hint_galley
-                    .as_ref()
-                    .map(|g| g.size().x + 12.0)
-                    .unwrap_or(0.0);
-                let tel_w = (full_w - hint_w).max(80.0);
                 ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(tel_w, 18.0),
-                        Layout::left_to_right(egui::Align::Center),
-                        |ui| {
+                    // Run-state dot + label.
+                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::new(8.0, 8.0), Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 3.5, state_color);
+                    ui.add_space(-6.0);
+                    ui.add(
+                        egui::Label::new(RichText::new(state_label).size(10.5).color(state_color).strong())
+                            .selectable(false)
+                            .wrap(false),
+                    );
+                    ui.separator();
+                    theme::status_metric(ui, "SPEED", &format!("{:.1} MIPS", self.display_mips));
+                    theme::status_metric(ui, "FPS", &format!("{:.0}", self.display_fps));
+                    theme::status_metric(ui, "PC", &format!("0x{:08X}", self.hud_pc));
+                    theme::status_metric(ui, "KEY", &format!("0x{:02X}", self.hud_key));
+                    ui.separator();
+                    theme::status_metric(ui, profile_tag, &profile_part);
+
+                    if ui.available_width() >= 280.0 {
+                        ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(&telemetry)
+                                    RichText::new(compact_hints)
                                         .monospace()
-                                        .size(11.0)
-                                        .color(theme::MUTED),
+                                        .size(10.0)
+                                        .color(egui::Color32::from_rgb(0x6D, 0x77, 0x87)),
                                 )
-                                .truncate(true)
-                                .selectable(false),
+                                .selectable(false)
+                                .wrap(false),
                             );
-                        },
-                    );
-                    if let Some(galley) = hint_galley {
-                        let pos = egui::pos2(
-                            ui.max_rect().right() - galley.size().x,
-                            ui.max_rect().center().y - galley.size().y * 0.5,
-                        );
-                        ui.painter().galley(pos, galley, theme::MUTED);
+                        });
                     }
                 });
             });
@@ -2584,7 +2752,7 @@ impl eframe::App for EmulatorApp {
         let overlay = &mut self.overlay;
         let canvas_frame = egui::Frame::none()
             .fill(theme::CANVAS)
-            .inner_margin(egui::Margin::same(12.0));
+            .inner_margin(egui::Margin::same(16.0));
         egui::CentralPanel::default()
             .frame(canvas_frame)
             .show(ctx, |ui| {
@@ -2691,6 +2859,28 @@ impl eframe::App for EmulatorApp {
         self.show_keymap_editor(ctx);
         self.show_sd_editor(ctx);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shutdown_worker();
+    }
+}
+
+impl Drop for EmulatorApp {
+    fn drop(&mut self) {
+        self.shutdown_worker();
+    }
+}
+
+fn delete_profile_at(store: &mut ProfileStore, idx: usize) {
+    if idx >= store.profiles.len() || store.profiles.len() <= 1 {
+        return;
+    }
+    store.profiles.remove(idx);
+    if idx < store.active {
+        store.active -= 1;
+    } else if store.active >= store.profiles.len() {
+        store.active = store.profiles.len() - 1;
+    }
 }
 
 fn resolve_active_keymap(
@@ -2700,22 +2890,8 @@ fn resolve_active_keymap(
     let Some(spec) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
         return (KeymapProfile::default_for_chip(chip), None);
     };
-    if let Some(preset) = KeymapProfile::by_preset_name(spec) {
-        return (preset, None);
-    }
-    let expanded = expand_tilde_path(Path::new(spec));
-    if expanded.is_file()
-        && let Ok(km) = KeymapProfile::load_from_file(&expanded)
-    {
-        return (km, Some(expanded));
-    }
-    let in_dir = crate::config::keymaps_dir().join(spec);
-    if in_dir.is_file()
-        && let Ok(km) = KeymapProfile::load_from_file(&in_dir)
-    {
-        return (km, Some(in_dir));
-    }
-    (KeymapProfile::default_for_chip(chip), None)
+    KeymapProfile::resolve_spec_with_path(spec, chip)
+        .unwrap_or_else(|_| (KeymapProfile::default_for_chip(chip), None))
 }
 
 /// Merge held virtual buttons with same-frame complete clicks.
@@ -2737,8 +2913,8 @@ fn merge_virtual_down(held: &[u8], clicked: &[u8], prev: &[u8]) -> Vec<u8> {
 pub fn run_startup(startup: GuiStartup) -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([860.0, 860.0])
-            .with_min_inner_size([740.0, 560.0])
+            .with_inner_size([1060.0, 840.0])
+            .with_min_inner_size([840.0, 580.0])
             .with_title("sc6531e-emu"),
         ..Default::default()
     };
@@ -2826,5 +3002,70 @@ mod tests {
         let (bindings2, claims_bs2) = active_keyboard_bindings(&mixx, Orientation::Deg0);
         assert!(claims_bs2);
         assert!(bindings2.iter().any(|&(k, hw, _)| k == egui::Key::Backspace && hw == rc(1, 2)));
+    }
+
+    #[test]
+    fn delete_profile_at_adjusts_active_index() {
+        let mut store = ProfileStore {
+            active: 2,
+            profiles: vec![
+                Profile::default_stage1(),
+                Profile::default_stage2(),
+                Profile {
+                    name: "Third".to_string(),
+                    ..Profile::default_stage2()
+                },
+            ],
+        };
+        delete_profile_at(&mut store, 0);
+        assert_eq!(store.active, 1, "active index shifts down when earlier profile removed");
+        assert_eq!(store.profiles[store.active].name, "Third");
+
+        delete_profile_at(&mut store, 1);
+        assert_eq!(store.active, 0, "active index clamps when last active profile removed");
+    }
+
+    #[test]
+    fn slow_menu_suppressed_press_emits_no_release() {
+        let mut filter = KeyFilter::new();
+        let t0 = Instant::now();
+        assert_eq!(
+            filter.shape_event(0x11, true, KeySensitivity::SlowMenu, t0),
+            Some(true)
+        );
+        assert_eq!(
+            filter.shape_event(0x11, false, KeySensitivity::SlowMenu, t0 + Duration::from_millis(10)),
+            Some(false)
+        );
+        // Second press within cooldown is suppressed, so its release must also be suppressed.
+        assert_eq!(
+            filter.shape_event(0x11, true, KeySensitivity::SlowMenu, t0 + Duration::from_millis(20)),
+            None
+        );
+        assert_eq!(
+            filter.shape_event(0x11, false, KeySensitivity::SlowMenu, t0 + Duration::from_millis(30)),
+            None
+        );
+    }
+
+    #[test]
+    fn validate_profile_paths_checks_keymap_and_extra_slot() {
+        let tmp = std::env::temp_dir().join(format!(
+            "sc6531e_validate_test_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, b"ok").unwrap();
+        let mut p = Profile::default_stage2();
+        p.flash_bin = Some(tmp.clone());
+        p.keymap = Some("does-not-exist-keymap-xyz".to_string());
+        assert!(validate_profile_paths(&p).is_err());
+
+        p.keymap = Some("mixx".to_string());
+        p.extra_bins.push(("bogus_slot".to_string(), tmp.clone()));
+        assert!(validate_profile_paths(&p).is_err());
+
+        p.extra_bins[0].0 = "0x04000000".to_string();
+        assert!(validate_profile_paths(&p).is_ok());
+        let _ = std::fs::remove_file(&tmp);
     }
 }

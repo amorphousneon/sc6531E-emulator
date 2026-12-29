@@ -1377,7 +1377,7 @@ fn lcdc_frame_end_irq_fires_intc0_bit22_and_clears() {
     assert_eq!(bus.intc0.irq_raw & (1 << 22), 0);
 
     // Trigger refresh (CTRL +0x00 bit 3) -> asserts INTC0 bit 22 and masked status +0x118.
-    bus.write32(0x20D0_0000, 1 << 3);
+    bus.write32(0x20D0_0000, (1 << 3) | 1);
     assert_eq!(bus.read32(0x20D0_0118) & 1, 1);
     assert_ne!(bus.intc0.irq_raw & (1 << 22), 0);
 
@@ -1417,7 +1417,7 @@ fn lcdc_osd1_rgb565_and_argb8888_partial_overlay() {
     // CAP block → stream the composed picture to the panel (fpdoom `lcdc_init`).
     bus.write32(0x20D0_00E0, 0x0000_0020);
     bus.write32(0x20D0_00E4, mem_map::SPI1_BASE >> 2);
-    bus.write32(0x20D0_0000, 1 << 3);
+    bus.write32(0x20D0_0000, (1 << 3) | 1);
     assert_eq!(bus.display.gc9106.framebuffer[0], 0x001F);
     assert_eq!(bus.display.gc9106.framebuffer[128 * 50], 0x001F);
 
@@ -1435,7 +1435,7 @@ fn lcdc_osd1_rgb565_and_argb8888_partial_overlay() {
     bus.write32(0x20D0_0060, 128);
     bus.write32(0x20D0_0064, 0);
     bus.write32(0x20D0_0068, 0xFF);
-    bus.write32(0x20D0_0000, 1 << 3);
+    bus.write32(0x20D0_0000, (1 << 3) | 1);
     assert_eq!(bus.display.gc9106.framebuffer[0], 0x0000, "outside rect -> bg_color");
     assert_eq!(bus.display.gc9106.framebuffer[1], 0xF800, "opaque red overlay dot");
     assert_eq!(bus.display.gc9106.framebuffer[128 * 50], 0x0000, "outside rect -> bg_color");
@@ -1476,7 +1476,7 @@ fn lcdc_img0_plus_osd1_capture_to_memory_and_panel_stream() {
     bus.write32(0x20D0_00E8, 0);
     bus.write32(0x20D0_00EC, (160 << 16) | 128);
     bus.write32(0x20D0_00F0, 128);
-    bus.write32(0x20D0_0000, 1 << 3);
+    bus.write32(0x20D0_0000, (1 << 3) | 1);
 
     // The capture commit writes the composed picture into memory and leaves the panel alone.
     assert_eq!(bus.display.gc9106.framebuffer[0], 0x0000, "capture must not touch the panel");
@@ -1494,7 +1494,7 @@ fn lcdc_img0_plus_osd1_capture_to_memory_and_panel_stream() {
     bus.write32(0x20D0_0060, 128);
     bus.write32(0x20D0_0064, 0);
     bus.write32(0x20D0_0068, 0xFF);
-    bus.write32(0x20D0_0000, 1 << 3);
+    bus.write32(0x20D0_0000, (1 << 3) | 1);
 
     assert_eq!(bus.display.gc9106.framebuffer[0], 0x07E0, "wallpaper streamed to panel");
     assert_eq!(bus.display.gc9106.framebuffer[80 * 128 + 10], 0xFFFF, "text streamed to panel");
@@ -1566,7 +1566,7 @@ fn lcdc_osd2_and_osd3_compose_and_flush_to_panel() {
     bus.write32(0x20D0_00E8, 0);
     bus.write32(0x20D0_00EC, (160 << 16) | 128);
     bus.write32(0x20D0_00F0, 128);
-    bus.write32(0x20D0_0000, 1 << 3);
+    bus.write32(0x20D0_0000, (1 << 3) | 1);
 
     assert_eq!(bus.read16(comp), 0x0010, "IMG0 base preserved");
     assert_eq!(bus.read16(comp + (4 * 128 + 4) * 2), 0x07E0, "OSD2 beats OSD1");
@@ -1588,7 +1588,7 @@ fn lcdc_osd2_and_osd3_compose_and_flush_to_panel() {
     bus.write32(0x20D0_0098, 0xFF);
     bus.write32(0x20D0_00E0, 0x0000_00B4);
     bus.write32(0x20D0_00E4, 0x6002_0000 >> 2);
-    bus.write32(0x20D0_0000, 1 << 3);
+    bus.write32(0x20D0_0000, (1 << 3) | 1);
 
     assert_eq!(bus.display.gc9106.framebuffer[0], 0x0010);
     assert_eq!(bus.display.gc9106.framebuffer[4 * 128 + 4], 0x07E0);
@@ -1947,7 +1947,7 @@ fn qvga_dynamic_panel_switches_on_disp_size_not_pitch() {
     bus.write32(0x20D0_0030, 240);
     bus.write32(0x20D0_00E0, 0x0000_0034);
     bus.write32(0x20D0_00E4, 0x6002_0000 >> 2);
-    bus.write32(0x20D0_0000, 1 << 3);
+    bus.write32(0x20D0_0000, (1 << 3) | 1);
     assert_eq!(bus.display.gc9106.fb_width, 128);
     assert_eq!(bus.display.gc9106.fb_height, 160);
 
@@ -1964,14 +1964,14 @@ fn qvga_dynamic_panel_switches_on_disp_size_not_pitch() {
     bus.write32(0x20D0_0004, (320 << 16) | 240);
     bus.write32(0x20D0_002C, (320 << 16) | 240);
     bus.write32(0x20D0_0030, 240);
-    bus.write32(0x20D0_0000, 1 << 3);
+    bus.write32(0x20D0_0000, (1 << 3) | 1);
     assert_eq!(bus.display.gc9106.fb_width, 240);
     assert_eq!(bus.display.gc9106.fb_height, 320);
     assert_eq!(bus.display.gc9106.framebuffer[319 * 240 + 239], 0xF800);
 
     // Subsequent partial 2x25 refresh stays in 240x320 QVGA mode.
     bus.write32(0x20D0_0004, (25 << 16) | 2);
-    bus.write32(0x20D0_0000, 1 << 3);
+    bus.write32(0x20D0_0000, (1 << 3) | 1);
     assert_eq!(bus.display.gc9106.fb_width, 240);
     assert_eq!(bus.display.gc9106.fb_height, 320);
 }
@@ -2036,4 +2036,195 @@ fn decoupled_keymap_hot_swap_and_raw_vendor_keys() {
     bus.set_key(key_code::DIGIT_9, true);
     assert_eq!((bus.read32(0x8700_002C) & 0xFF) as u8, rc(4, 1));
     assert_eq!(bus.read32(0x0400_1234), 0xCAFE_BABE);
+}
+
+#[test]
+fn batch1_picture_word_count_zero_and_caps() {
+    use sc6531e_emu::periph::picture;
+
+    let mut bus = Sc6531eBus::new();
+    // C1: START with word_count == 0 must not pull the entire PSRAM bank.
+    bus.write32(0x0400_0000, 0xAABB_CCDD);
+    bus.write32(picture::BASE + picture::SCAN, 0x0400_0000);
+    bus.write32(picture::BASE + picture::START, 1 << 31);
+    assert_eq!(bus.picture.read32(picture::BASE + picture::STREAM_WORDS), 0);
+
+    // C2: huge converter SIZE must not panic/OOM and still completes INT_CONVERTED.
+    bus.write32(picture::BASE + picture::CTRL, 1 << 1);
+    bus.write32(picture::BASE + picture::SIZE, (8190 << 16) | 4095);
+    bus.write32(picture::BASE + picture::OUT_SIZE, (16 << 16) | 16);
+    bus.write32(picture::BASE + picture::OUT_Y, 0x0401_0000);
+    bus.write32(picture::BASE + picture::SCAN, 0x0402_0000);
+    bus.write32(picture::BASE + picture::OUT_FMT, 4 << 4);
+    bus.write32(picture::BASE + picture::CONVERT, 1);
+    assert_ne!(
+        bus.picture.read32(picture::BASE + picture::INT_STS) & picture::INT_CONVERTED,
+        0
+    );
+
+    // C2: huge ZIPDEC dst_len fails cleanly with error bit 25 instead of aborting.
+    bus.write32(0x20E0_000C, 0x0400_0000);
+    bus.write32(0x20E0_0010, 0x0410_0000);
+    bus.write32(0x20E0_0014, 32);
+    bus.write32(0x20E0_0018, u32::MAX);
+    bus.write32(0x20E0_0000, 1);
+    assert_eq!(bus.read32(0x20E0_0008) & (1 << 25), 1 << 25);
+
+    // C2: huge SDIO CMD18 transfer sets INT_ERR instead of allocating ~268 MiB.
+    bus.sdio.load_image(vec![0u8; 4096]);
+    bus.write32(0x2070_0000, 0x0400_1000);
+    bus.write32(0x2070_0004, (65535 << 16) | 4095);
+    bus.write32(0x2070_000C, 18 << 24);
+    assert_ne!(bus.read32(0x2070_0030) & (1 << 15), 0);
+}
+
+#[test]
+fn batch1_cp15_mixed_subpage_ap_not_cached_in_tlb() {
+    use sc6531e_emu::bus::AccessType;
+    use sc6531e_emu::cpu::cp15::Cp15;
+
+    let mut bus = Sc6531eBus::new();
+    let ttbr = 0x0430_0000u32;
+    let l2_base = 0x0431_0000u32;
+    // Coarse L1 entry for VA 0x0800_0000 (domain 0).
+    bus.write32(ttbr + ((0x0800_0000 >> 20) << 2), l2_base | 0b01);
+    // Small page (0b10): subpage 0 (0..0x3FF) = AP 0b11 (RW), subpage 1 (0x400..0x7FF) = AP 0b01 (no user access).
+    let ap_bits = 0b01_01_01_11u32;
+    bus.write32(l2_base, 0x0400_0000 | (ap_bits << 4) | 0b10);
+
+    let mut cp15 = Cp15::new();
+    cp15.domain_access = 0b01; // domain 0 = Client
+    cp15.ttbr = ttbr;
+    cp15.write(0, 1, 0, 0, cp15.control | 1);
+
+    // User read on subpage 0 succeeds.
+    assert_eq!(
+        cp15.translate_va(&mut bus, 0x0800_0000, AccessType::Read, false),
+        Ok(0x0400_0000)
+    );
+    // User read on subpage 1 MUST fault instead of inheriting subpage 0's cached AP.
+    assert!(
+        cp15.translate_va(&mut bus, 0x0800_0400, AccessType::Read, false)
+            .is_err()
+    );
+}
+
+#[test]
+fn batch1_smc_write32_guard_and_sdio_sdhc_cmd6() {
+    let mut bus = Sc6531eBus::new();
+    // H4: write32 to PSRAM during SMC ID mode (bit 0 = 0) must not corrupt PSRAM.
+    bus.write32(0x0400_2000, 0x1234_5678);
+    bus.write32(0x2000_0084, 0); // enter ID mode
+    assert!(bus.smc.in_id_mode());
+    bus.write32(0x0400_2000, 0xDEAD_BEEF);
+    bus.write32(0x2000_0084, 1); // exit ID mode
+    assert_eq!(bus.read32(0x0400_2000), 0x1234_5678);
+
+    // H7: SDHC always addresses by 512-byte sectors even when blk_size != 512.
+    let mut img = vec![0u8; 4096];
+    img[1024..1028].copy_from_slice(&0x55AA_33CCu32.to_le_bytes());
+    img[128..132].copy_from_slice(&0x1111_2222u32.to_le_bytes());
+    bus.sdio.load_image(img);
+    bus.write32(0x2070_0000, 0x0400_3000); // SDMA_ADDR
+    bus.write32(0x2070_0004, (1 << 16) | 64); // 1 block of 64 bytes
+    bus.write32(0x2070_0008, 2); // sector 2 -> byte 1024 (not 2*64 = 128)
+    bus.write32(0x2070_000C, 17 << 24);
+    assert_eq!(bus.read32(0x0400_3000), 0x55AA_33CC);
+
+    // H8: CMD6 with DATA_PRESENT writes 64 zero bytes to SDMA_ADDR.
+    for i in 0..16u32 {
+        bus.write32(0x0400_4000 + i * 4, 0xFFFF_FFFF);
+    }
+    bus.write32(0x2070_0000, 0x0400_4000);
+    bus.write32(0x2070_000C, (6 << 24) | (1 << 21));
+    assert_eq!(bus.read32(0x0400_4000), 0);
+    assert_eq!(bus.read32(0x0400_403C), 0);
+}
+
+#[test]
+fn batch1_adi_reversible_chip_switch_and_pbint_released() {
+    let mut bus = Sc6531eBus::new();
+    // E starts with PBINT (bit 1) pressed and LDO reg 0x4A8 = 0x23.
+    assert_eq!(bus.read16(0x8200_14A8), 0x23);
+    assert_ne!(bus.adi.eic_inputs() & (1 << 1), 0);
+
+    // Switch to BA: E LDO cleared, BA RTC set, active-low PBINT (bit 3) asserted (0) on cold boot.
+    bus.set_chip(ChipVariant::Sc6531ba);
+    assert_eq!(bus.read16(0x8200_14A8), 0);
+    assert_eq!(bus.read16(0x8200_1650), 0xBB00);
+    assert_eq!(bus.adi.eic_inputs() & (1 << 3), 0, "BA PBINT asserted on cold boot");
+    bus.adi.set_power_key(false);
+    assert_ne!(bus.adi.eic_inputs() & (1 << 3), 0, "releasing BA PBINT sets bit 3 high");
+
+    // Switch back to E: restores E LDO, clears BA RTC, restores E PBINT.
+    bus.set_chip(ChipVariant::Sc6531e);
+    assert_eq!(bus.read16(0x8200_14A8), 0x23);
+    assert_eq!(bus.read16(0x8200_1650), 0);
+    assert_ne!(bus.adi.eic_inputs() & (1 << 1), 0);
+}
+
+#[test]
+fn batch1_display_orientation_enable_and_spi1_data_guard() {
+    let mut bus = Sc6531eBus::new();
+    // H13: full 160x128 landscape persists on effective_dims(0), and clears qvga on full 128x160.
+    assert_eq!(bus.display.gc9106.effective_dims_for(160, 128), (160, 128));
+    assert_eq!(bus.display.gc9106.effective_dims(0), (160, 128));
+    assert_eq!(bus.display.gc9106.effective_dims_for(240, 320), (240, 320));
+    assert_eq!(bus.display.gc9106.effective_dims_for(2, 25), (240, 320));
+    assert_eq!(bus.display.gc9106.effective_dims_for(128, 160), (128, 160));
+
+    // H14: LCDC_CTRL bit 3 without enable bit 0 must not fire refresh/IRQ.
+    bus.write32(0x20D0_0110, 1);
+    bus.write32(0x20D0_0000, 1 << 3);
+    assert_eq!(bus.intc0.irq_raw & (1 << 22), 0);
+    assert_eq!(bus.dbg_lcdc_copies, 0);
+
+    // H14: partial ToPanel refresh preserves untouched pixels outside CASET/RASET.
+    bus.display.gc9106.set_dims(128, 160);
+    bus.display.gc9106.framebuffer[0] = 0x1234;
+    bus.write16(0x6000_0000, 0x002A);
+    for b in [0u16, 10, 0, 11] {
+        bus.write16(0x6002_0000, b);
+    }
+    bus.write16(0x6000_0000, 0x002B);
+    for b in [0u16, 20, 0, 21] {
+        bus.write16(0x6002_0000, b);
+    }
+    let src = 0x0405_0000u32;
+    for i in 0..4u32 {
+        bus.write16(src + i * 2, 0xF800);
+    }
+    bus.write32(0x20D0_0004, (2 << 16) | 2);
+    bus.write32(0x20D0_0020, 0x0000_4251);
+    bus.write32(0x20D0_0024, src >> 2);
+    bus.write32(0x20D0_002C, (2 << 16) | 2);
+    bus.write32(0x20D0_0030, 2);
+    bus.write32(0x20D0_0034, (20 << 16) | 10);
+    bus.write32(0x20D0_00E0, 0x0000_0034);
+    bus.write32(0x20D0_00E4, 0x6002_0000 >> 2);
+    bus.write32(0x20D0_0000, (1 << 3) | 1);
+    assert_eq!(bus.display.gc9106.framebuffer[0], 0x1234, "outside partial window kept");
+    assert_eq!(bus.display.gc9106.framebuffer[20 * 128 + 10], 0xF800, "partial dst_x/dst_y copied");
+
+    // H16: spi1_write32 in data mode must not hijack 0xDA..=0xDC high bytes as RDID reads.
+    bus.display.spi1_write32(0x64, 1);
+    bus.display.spi1_write32(0x54, 0x8000); // data mode
+    bus.display.gc9106.write_cmd(0x2C);
+    bus.display.spi1_write32(0x00, 0x0000_DA42);
+    bus.display.spi1_write32(0x00, 0x0000_DB11);
+    assert_eq!(bus.display.spi1_read32(0x00), 0, "data write must not load RDID read buffer");
+}
+
+#[test]
+fn batch1_dsp_write_int_clr_no_double_tx_ack() {
+    let mut bus = Sc6531eBus::new();
+    let hci_cmd = [0x01u8, 0x03, 0x0C, 0x00];
+    for (i, &b) in hci_cmd.iter().enumerate() {
+        bus.write8(0x3010_0400 + i as u32, b);
+    }
+    bus.write32(0x3010_03FC, hci_cmd.len() as u32);
+    // Writing bits 15 (CP_TX_ACK clear) and 13 (ARM_TX_DOORBELL) together must NOT re-assert bit 15.
+    bus.write32(0x8B00_0160, (1 << 15) | (1 << 13));
+    assert_eq!(bus.read32(0x8B00_0140) & (1 << 15), 0);
+    assert_eq!(bus.read32(0x3010_03F8), 0);
 }

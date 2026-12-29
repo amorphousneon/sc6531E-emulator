@@ -34,4 +34,4 @@ pub use sfc::Sfc;
 pub use smc::Smc;
 pub use timer::AonTimer;
 pub use usb::UsbUdc;
-pub use zip::{ZipAction, ZipDec, sprd_lzma_decompress};
+pub use zip::{ZipAction, ZipDec, sprd_lzma_decompress, sprd_lzma_decompress_checked};

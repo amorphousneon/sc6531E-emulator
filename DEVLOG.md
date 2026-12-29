@@ -499,3 +499,76 @@ Disassembling `0x0827_32A0..0x0827_3354`, `0x0807_522E`/`0x0807_5254`, and the S
   - `src/cpu/arm.rs`: odd `imm8` words in `exec_vfp_ldm_stm` read/discard or write `0` rather than preserving a half-D register.
   - `src/main.rs`: confirm whether the unhandled-MMIO printout cap (raised `40 → 200` during debugging) was reverted back to `40`.
   - Pre-existing repo-wide items left out of this commit: unconditional `dbg_*` increments in bus hot paths and committed `examples/diag_*.rs` harnesses.
+
+### 43. `OSD2`/`OSD3` Compositing, Review Cleanups & Live GUI `Set date` (`00de2d2`)
+- **Review cleanups:** Replaced literal `0x680` in `Adi::adc_base()` with `ANA_ADC_BASE_E` / `ANA_ADC_BASE_BA`, updated BA tests to call `adi.set_chip(ChipVariant::Sc6531ba)`, and simplified `ba_dsp_shm_offset()` to check `self.chip`.
+- **Unified `OSD1`/`OSD2`/`OSD3` compositing (`src/periph/display.rs`, `src/bus/sc6531e.rs`):**
+  - Replaced single-layer `osd1` with `[Option<OsdLayer>; 3]` parsed across `+0x50` / `+0x80` / `+0xB0` (stride `0x30`), honoring bit-0 `LAYER_ENABLE`, RGB565 (`0x0255`), ARGB8888 (`0x0031`), and default alpha `0xFF` when `+0xC8` is unwritten.
+  - Composited strictly in hardware order: `bg_color → IMG0 → OSD1 → OSD2 → OSD3`.
+  - Added regression test `lcdc_osd2_and_osd3_compose_and_flush_to_panel` covering both combined `ToMemory` composition and `OSD2`-only `ToPanel` flushing.
+- **Live GUI `step_block` stall resolved:** Fixed the SC6531BA live GUI spin at `0x0400_84B8` / `0x0400_84BC` (`1–2 FPS`) so `/tmp/ipro_with_nv.bin --chip ba` boots directly to the live **Set date** screen.
+
+### 44. CLI `--chip` Forwarding & `SC6531BA` Keypad Remap (`41b65aa`, `d44764f`)
+- **CLI fix (`src/main.rs`):** Forwarded `--chip e|ba|da` into the GUI `BootRequest` profile (`41b65aa`).
+- **Keypad matrix remap (`src/periph/keypad.rs`, `src/bus/sc6531e.rs`):** Extracted the real `SC6531BA` 5×8 `u16` matrix table at `0x0006_CA88` from `ipro_with_nv.bin` (`key_code_ba::*`), fixing swapped `RSOFT`/`LSOFT`, `CALL`/`0`, `#`/`9`, and D-pad keys via `map_key_for_chip(chip, code)` while leaving `SC6531E` Stage 1 & Stage 2 untouched.
+- Added regression test `sc6531ba_keymap_matches_firmware_matrix_table`; live GUI reached the **iPro** home screen cleanly.
+
+### 45. Zero-Dependency HW JPEG Decoder & YCbCr Converter (`58eabee`)
+- **Implementation (`src/periph/picture.rs`, `src/bus/sc6531e.rs`):** Replaced the status-only stub at `0x2020_0000..=0x2021_FFFF` with a pure-Rust hardware JPEG pipeline (zero new crates):
+  - Hardware-table Huffman decoding (`SYMBOLS`, `DC_LENGTHS`/`AC_LENGTHS`, `DC_CODES`/`AC_CODES`) fed from `SCAN`/`SCAN2` via `START` (`0x2021_0400`).
+  - Bit-reversed `QTAB`, separable 8×8 IDCT, all Spreadtrum sampling modes (`0..=6`), `SCALE` shifts, `FF 00` byte unstuffing, `RST0..RST7` restart markers, and ping-pong `OUT_Y`/`OUT_C` & `OUT_Y2`/`OUT_C2` band output.
+  - Colour-space converter (`CONVERT` `0x2020_0130`): `YCbCr 4:2:2`, `4:2:0` (2- and 3-plane), `Y`, `RGB32`, and `RGB565` inputs → `YCbCr 4:2:2`/`4:2:0`, `RGB565`, or `RGB32` with crop, bilinear resize, and slice accumulation.
+  - Retained immediate status-only fallback when no bitstream/tables are programmed so existing unit tests remain green.
+- **Verification:** Added `picture_decodes_hw_jpeg_422_and_converts_ycbcr_to_rgb565`; **iPro** (`SC6531BA`) now renders its full live JPEG homescreen wallpaper and clean top status bar.
+
+### 46. `MIXX` `SC6531BA` 16 MiB Bring-Up, Pure-Rust VFPv2 & Dynamic `240×320` QVGA (`e94e470`)
+- **Target:** Second real `SC6531BA` dump (`flash-MIXX(BA).bin`, 16 MiB, Spreadtrum Boot Block v3.0, May 2013, ThreadX RTOS), loaded strictly read-only.
+- **Pure-Rust VFPv2 (`src/cpu/vfp.rs`, `src/cpu/arm.rs`, `src/cpu/mod.rs`):** Replaced the minimal VFP stub with a dedicated `vfp.rs` module (zero new deps):
+  - Aliased `s0..s31` onto `vfp_d: [u64; 16]` (little-endian low/high halves).
+  - Preserved lazy context switching: traps to `UND` when `FPEXC.EN` (bit 30) is clear (allowing `VMRS`/`VMSR` to toggle `FPEXC`).
+  - Implemented round-toward-zero clamped `vcvt.{u32,s32}.{f32,f64}` and exact `VCMP`/`VCMPE` → `FPSCR` `NZCV` flags for `VMRS APSR_nzcv, FPSCR`.
+  - Added unit tests covering the `0x0400_59FC..0x0400_5A0C` firmware sequence, lazy trapping, `VCMP`/`VMRS`, and clamped `VCVT`.
+- **Dynamic QVGA panel (`src/periph/display.rs`, `src/bus/sc6531e.rs`):** Raised internal framebuffer capacity to `76,800` px (`240×320` / `320×240`). Triggered promotion strictly from `LCDC` `disp_size` (`disp_w > 160 || disp_h > 160`), never `pitch` alone, so wide-stride `128×160` blits never flip into QVGA. Preserved pre-programmed QVGA `CASET`/`RASET` windows across promotion.
+- **Verification:** Added `qvga_dynamic_panel_switches_on_disp_size_not_pitch`; `MIXX` booted cleanly to its full unclipped **`240×320`** boot logo and password prompt.
+
+### 47. Decoupled Keymap Profiles, Hot-Reload & Custom Matrix Editor (`e94e470`)
+- **Data model & presets (`src/config/keymap.rs`):** Added serializable `KeymapProfile` (up to `8×8` matrix of `(row, col) -> KeyAction { label, sc_code, host_key }`), independent from `ChipVariant`. Built-in presets: `sc6531e`, `ipro` (`0x0006_CA88`), and `mixx` (extracted 5×8 matrix at `0x0409_9DCC`). Supports sparse `.toml`/`.json` (`keys`) and matrix `.json` (`cells`) in `~/.config/sc6531e-emu/keymaps/`.
+- **CLI, Worker & Bus (`src/main.rs`, `src/bus/sc6531e.rs`, `src/ui/worker.rs`):** Added `--keymap <preset|path>`, `profile.keymap`, `WorkerCommand::{SetKeymap, RawKeyEvent}`, and live hot-swapping without resetting VM memory (`decoupled_keymap_hot_swap_and_raw_vendor_keys`). Moved `serde_json` to `[dependencies]` in `Cargo.toml`.
+- **In-app Matrix Editor (`src/ui/keymap_editor.rs`, `src/ui/dialogs.rs`):** Interactive grid editor with press-a-key host binding capture, raw hex `sc_code` editing, case-insensitive conflict highlighting, live hardware-key indicator, and async load/save/delete dialogs. **`127/127` tests green**, `0` warnings.
+
+### 48. `MIXX` Password-Prompt Repaint Diagnostic
+- **Symptom:** Typing `1, 2, 3, 4` on the `MIXX` `240×320` password prompt fired `INTC0` bit 12 (`KPD_INT_RAW 0x01 → 0x00`), wrote `"1234"` into PSRAM at `0x043C_CEE8`, and dirtied 36 PSRAM pages while `lcdc_copies` stayed at `9` (`2×25` cursor).
+- **Finding:** `display.rs` was not dropping refreshes — `MIXX` had auto-slept (`DISPOFF 0x28` → `SLPIN 0x10` → `LCDC_CTRL = 0x02`) and woke on keypress (`LCDC_CTRL = 0x03`, `SLPOUT 0x11`).
+
+### 49. Desktop UI Layout Rebuild (Uncommitted Working Tree)
+- **Changes (`src/ui/theme.rs`, `src/ui/mod.rs`, `src/ui/keymap_editor.rs`):** Rebuilt the desktop UI layout into a cleaner two-band header + `SUBBAR`, structured monospace telemetry status bar, and roomier Profile & Keymap editors with improved spacing, visual hierarchy, and card framing. Kept all controls and shortcuts intact.
+
+### 50. Full Read-Only Codebase Audit (`40` Files / `25,248` Lines)
+- Audited all `40` source files in `src/` and produced `codebase_audit.md` documenting **`71` verified findings**:
+  - **2 Critical:** `C1` (`picture.rs` `START` with `word_count == 0` reading full bank) and `C2` (unbounded guest-controlled allocations in `read_ram_span`, `zip.rs`, `picture.rs`, `sdio.rs`).
+  - **26 High:** block-cache/MMU/bus soundness (`H1`–`H5`), CLI `sdboot1` override (`H6`), peripheral bugs (`H7`–`H12`), display & JPEG bugs (`H13`–`H23`), worker/keymap/SD-editor lifecycle & safety bugs (`H24`–`H26`).
+  - **27 Medium & 16 Low:** timing/PC drift, sub-word MMIO, keypad slot reuse, `timer.rs` `u32` accumulators & pause jump, `display.rs`/`picture.rs` bounds, UI/dialog/SD-editor edge cases, and `BlockCache::index` slot utilization (`L1`).
+
+### 51. Audit Batch 1 Fixes — Core, Bus, MMU, Peripherals, Display, JPEG & Safety
+- **Scope:** Fixed `C1`, `C2`, `L1`, `H1`–`H5`, `H7`–`H23`, `H24`/`H25` core, `M7`–`M9`, `M13`–`M14`, `M18`, `M22`, and `M24` (leaving out-of-scope CPU/UI items untouched).
+- **Key fixes:**
+  - **Safety caps (`C1`, `C2`):** skipped `read_bytes` on `word_count == 0`; separated `read_ram_to_end` from capped `read_ram_span` (`16 MiB`); added `MAX_ZIP_OUT` (`16 MiB`), `MAX_SDMA_LEN` (`16 MiB`), and `MAX_PICTURE_PIXELS` (`4 Mi px`).
+  - **Cache, CP15 & Bus (`L1`, `H1`–`H5`, `M7`–`M9`):** fixed `BlockCache::index` shift (`32 - 10`); bypassed 4 KiB TLB for mixed-AP small pages; invalidated code cache on SMC ID-mode toggle and across both pages on unaligned `write16`/`write32`; guarded PSRAM `write32` with `!smc.in_id_mode()`; added `ba_dsp_shm_offset` to `read_ram*`/`write_ram8`; fixed LCM window `read8`/32-bit packing; eliminated broken 32-bit RMW on `DSP_SHM`/`DSP_INT_CLR`/`ADI` `write8`; included `intc0.fiq_en` in `idle_skip_cycles()`.
+  - **Peripherals (`H7`–`H12`, `M13`, `M14`):** fixed SDHC fixed 512-byte offset, `write_sectors` `INT_ERR` propagation, and 64-byte `CMD6` status buffer; added `sprd_lzma_decompress_checked` EOF overread detection → error bit 25; made `Adi::set_chip` cleanly reversible (dual-halfword hooks on 32-bit writes); prevented `Dsp::write_int_clr` double-ack/resend when bits 13 & 15 are both written; fixed keypad slot overwrite while release raw bit is unacknowledged; moved timer accumulators to `u64`, fixed `cycles_until_next_irq` wrap handling, masked `0x3004` with `SYST_CTRL_ALARM_EN`, and added `set_realtime_paused`.
+  - **Display & JPEG (`H13`–`H23`, `M18`, `M22`):** preserved landscape orientation on narrow/partial refreshes and cleared `qvga` latch on full `128×160`/`160×128`; gated `LCDC` refresh/IRQ on `LCDC_CTRL` bit 0 (updated 10 bus test writes from `1 << 3` to `(1 << 3) | 1`) and fixed partial `ToPanel` updates; added missing `Gc9106` power/sleep/status/`RDID`/`RAMRD` commands; gated `spi1_write32` `0xDA..=0xDC` to command mode; clamped `CASET`/`RASET` (preserving pre-programmed QVGA windows); capped `pitch` with checked math; clamped `cur_col`/`cur_row` and release-safe bounds; fixed `picture.rs` `BAND_MCUS < cols` via `emitted_rows`, odd `out_w` chroma stride (`div_ceil(2)`), `SIZE` height crop, unexpected `RST0..RST7` when `RESTART == NO_RESTART`, slice width mismatch, `INT_CONVERTED` on read failure, and complete `clear_decoder()`.
+  - **Worker & Keymap core (`H24`, `H25`, `M24`):** added `Machine::is_stage2` so Stage 1 WFI does not lock `syst_cycles_per_ms = 208_000`; stopped premature `reset_runtime_state()` before `try_boot()`; broke immediately on `Shutdown`; wired `SetPaused` → `set_realtime_paused`; restricted `delete_custom_keymap` to canonical `.toml`/`.json` inside `keymaps_dir()`; unified `resolve_active_keymap` with `KeymapProfile::resolve_spec_with_path`.
+- **Cold-boot smoke catch (`H10`):** Releasing BA active-low `PBINT` (`1 << 3`) on cold boot caused `iPro` to power off immediately into `0x0000_77DE` (`b.n 0x77de`). Restored cold-boot `PBINT` asserted (`0` on BA, matching `EIC_PBINT` on E; Stage 1 explicitly releases via `set_power_key(false)`).
+- **Verification:** `cargo check --offline --all-targets` (`0` warnings), **`cargo test --offline` `135/135`**, `cargo build --offline --release` (`0` warnings). Verified headless read-only smoke runs:
+  - **iPro (`SC6531BA`, 1B steps):** `zip_decodes = 1,735`, `unhandled_mmio = 92`, `0` asserts, `20,480 / 20,480` px (`128×160`).
+  - **MIXX (`SC6531BA`, 1B steps):** `zip_decodes = 819`, `unhandled_mmio = 70`, `0` asserts, `76,685 / 76,800` px (`240×320`).
+  - **SC6531E (150M steps):** `zip_decodes = 2,174`, `unhandled_mmio = 0`, `0` asserts.
+
+### 52. Audit Batch 2 Fixes — CLI, Worker/UI Lifecycle, Keymap Editor, Profiles, Dialogs & SD Editor
+- **CLI startup (`H6`, `src/main.rs`):** Tracked `load_addr_explicit` / `entry_explicit` and added `default_profile_load_addr` so `--sd`/`--chip`/`--keymap` without `--bin`/`--flash` preserves saved `sdboot1` `0x4000_4000` load/entry instead of overriding to `0x1400_0000`.
+- **Worker & UI lifecycle (`H24` UI, `H25` UI, `src/ui/worker.rs`, `src/ui/mod.rs`):** Wrapped `spawn_worker` in `catch_unwind` to surface panics in `shared.error`; added `shutdown_worker()` called from `on_exit` and `Drop`; checked `worker_handle.is_finished()` so a dead worker never displays `"Running"`; deferred `active_keymap*` / `paused` / `last_dpad_orient` updates in `reboot_with_request` until `generation` advances; updated `apply_keymap_live` to persist through `cli_profile` / `store` + `profiles.toml` so `Reset` keeps live keymap switches.
+- **Keymap editor & persistence (`M25`, `src/config/keymap.rs`, `src/ui/keymap_editor.rs`):** Replaced `!text.contains("\"cells\"")` in `parse_keymap_json` with explicit `serde_json::Value` schema matching (`keys` vs `cells`, rejecting objects missing both); made `save_to_file` atomic (temp + `sync_all` + `rename`); blocked preset shadowing (`sc6531e`/`ipro`/`mixx`) and colliding slug overwrites on `Save`; surfaced `parse_hex_u8` errors inline; added unsaved-changes confirmation before `New from preset…`, `Load file…`, or closing discards edits.
+- **Input filters, profiles & atomic saves (`M26`, `src/ui/mod.rs`, `src/config/profiles.rs`):** Tracked `emitted_down` in `KeyFilter` so `SlowMenu` never emits a spurious release after a cooldown-suppressed press; unified keyboard and virtual matrix keys through `self.raw_key_filter` in `poll_input` (keeping `KEY_POWER` separate); added `delete_profile_at` to adjust/clamp `draft.active`; validated `profile.keymap` and `extra_bins` slot names in `validate_profile_paths`; removed per-keystroke `.trim()` in `opt_path_row`/`extra_bin_row` (trimming inside `persist_draft`); made `ProfileStore::save` atomic and backed up corrupt `profiles.toml` to `profiles.toml.bak.<secs>` in `load_or_init`.
+- **Dialogs & SD Image Editor (`H26`, `M27`, `src/ui/dialogs.rs`, `src/ui/sd_editor.rs`, `src/ui/mod.rs`):**
+  - `dialogs.rs`: added `parse_path_bytes` preserving spaces and raw Unix bytes (`--separator=\0` for `zenity --multiple`), `sanitize_kdialog_path` (`./` prefix on relative leading `-` paths), and `run_command_with_timeout` (`300s` timeout + threaded stdout/stderr draining + kill/reap).
+  - `sd_editor.rs`: cleared `save_path_text` when opening images outside `32..=2048 MB`; added `cancel: Arc<AtomicBool>` and `handle: Option<JoinHandle<()>>` joined in `Drop` before removing `work_dir`; added `--` before positional operands in `mkfs_command`/`mcopy_*`/`mmd_command` and rejected `@@` where reserved; fixed `attach_sd_to_profile` via `cli_profile` and `editor_store_indices`; added case-insensitive collision checks in `scan_dir`; switched inline rename focus to one-shot `rename_needs_focus`; prevented `Enter` in `new folder name` from also committing rename.
+- **Verification:** `cargo check --offline --all-targets` (`0` warnings), **`cargo test --offline` `142/142`** (`62` lib, `16` `armv5te`, `63` `sc6531e_bus`, `1` `single_step`; includes live `mtools` round-trip with `--`), `cargo build --offline --release` (`0` warnings).

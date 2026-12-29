@@ -171,8 +171,18 @@ impl Keypad {
     /// Latch a `(slot, code, is_press)` edge into `raw`/`status`, or queue it
     /// if that slot's edge bit is already latched and not yet acknowledged.
     fn latch(&mut self, slot: usize, code: u8, is_press: bool) {
-        let bit = if is_press { 1 << slot } else { 1 << (4 + slot) };
-        if (self.raw & bit) != 0 {
+        let press_bit = 1u32 << slot;
+        let release_bit = 1u32 << (4 + slot);
+        let bit = if is_press { press_bit } else { release_bit };
+        // Never overwrite `status[slot]` while the slot's release edge is still
+        // unacknowledged, and preserve FIFO ordering behind already-queued edges.
+        let busy = if is_press {
+            (self.raw & (press_bit | release_bit)) != 0
+        } else {
+            (self.raw & release_bit) != 0
+        };
+        let has_pending = self.pending.iter().any(|&(s, _, _)| s as usize == slot);
+        if busy || has_pending {
             self.pending.push_back((slot as u8, code, is_press));
             return;
         }
@@ -241,22 +251,33 @@ impl Keypad {
         match offset {
             REG_INT_CLR => {
                 // Write-1-to-clear only the latched raw status bits, then
-                // re-latch any queued edge events for the acknowledged slots.
+                // re-latch the oldest queued edge event for each acknowledged slot
+                // whose raw bits are now clear enough to accept it.
                 self.raw &= !val;
                 for slot in 0..4u32 {
-                    let press_acked = (val & (1 << slot)) != 0;
-                    let release_acked = (val & (1 << (4 + slot))) != 0;
-                    if !press_acked && !release_acked {
+                    let press_bit = 1u32 << slot;
+                    let release_bit = 1u32 << (4 + slot);
+                    if (val & (press_bit | release_bit)) == 0 {
                         continue; // this slot's bits were not written 1
                     }
-                    // Re-latch the oldest queued event for this slot, if any.
                     if let Some(pos) = self
                         .pending
                         .iter()
                         .position(|&(s, _, _)| s as u32 == slot)
                     {
-                        let (_, code, is_press) = self.pending.remove(pos).unwrap();
-                        self.latch(slot as usize, code, is_press);
+                        let (_, code, is_press) = self.pending[pos];
+                        let can_latch = if is_press {
+                            (self.raw & (press_bit | release_bit)) == 0
+                        } else {
+                            (self.raw & release_bit) == 0
+                        };
+                        if can_latch {
+                            self.pending.remove(pos);
+                            self.raw |= if is_press { press_bit } else { release_bit };
+                            if is_press {
+                                self.status[slot as usize] = code;
+                            }
+                        }
                     }
                 }
             }

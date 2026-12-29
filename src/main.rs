@@ -9,7 +9,9 @@ use std::{env, fs, process};
 struct CliArgs {
     bin: Option<PathBuf>,
     load_addr: u32,
+    load_addr_explicit: bool,
     entry: u32,
+    entry_explicit: bool,
     flash: Option<PathBuf>,
     sd: Option<PathBuf>,
     headless: bool,
@@ -31,6 +33,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut args = env::args().skip(1);
     let mut bin: Option<PathBuf> = None;
     let mut load_addr: u32 = mem_map::PSRAM_ALIAS_BASE;
+    let mut load_addr_explicit = false;
     let mut entry: Option<u32> = None;
     let mut flash: Option<PathBuf> = None;
     let mut sd: Option<PathBuf> = None;
@@ -52,6 +55,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--load-addr" => {
                 load_addr = parse_hex_u32(&args.next().ok_or("missing hex after --load-addr")?)?;
+                load_addr_explicit = true;
             }
             "--entry" => {
                 entry = Some(parse_hex_u32(
@@ -128,11 +132,14 @@ fn parse_args() -> Result<CliArgs, String> {
     if let Some(spec) = keymap.as_deref() {
         KeymapProfile::resolve_spec(spec, chip.unwrap_or(ChipVariant::Sc6531e))?;
     }
+    let entry_explicit = entry.is_some();
     let default_entry = if bin.is_some() { load_addr } else { mem_map::NOR_BASE };
     Ok(CliArgs {
         bin,
         load_addr,
+        load_addr_explicit,
         entry: entry.unwrap_or(default_entry),
+        entry_explicit,
         flash,
         sd,
         headless,
@@ -159,6 +166,19 @@ fn apply_sd_override(profile: &mut Profile, sd: Option<&PathBuf>) {
         *slot = sd.clone();
     } else {
         profile.extra_bins.push(("sd".to_string(), sd.clone()));
+    }
+}
+
+fn default_profile_load_addr(profile: &Profile) -> u32 {
+    match profile.mode {
+        BootMode::Stage1BareMetal => {
+            if profile.sdboot1.is_some() {
+                mem_map::NOR_FDL1_BASE
+            } else {
+                mem_map::PSRAM_ALIAS_BASE
+            }
+        }
+        BootMode::Stage2Mocor => mem_map::NOR_BASE,
     }
 }
 
@@ -209,28 +229,11 @@ fn build_gui_startup(args: &CliArgs) -> GuiStartup {
             load_addr: args.load_addr,
             entry: Some(args.entry),
         })
-    } else if let (Some(sd), Some(saved)) = (&args.sd, store.active_profile().cloned()) {
-        // `--sd` without `--bin`/`--flash`: override the active profile's SD image.
-        let mut profile = saved;
-        if let Some(c) = args.chip {
-            profile.chip = c;
-        }
-        if args.keymap.is_some() {
-            profile.keymap = args.keymap.clone();
-        }
-        apply_sd_override(&mut profile, Some(sd));
-        let entry = match profile.mode {
-            BootMode::Stage1BareMetal => args.load_addr,
-            BootMode::Stage2Mocor => mem_map::NOR_BASE,
-        };
-        Some(CliBoot {
-            profile,
-            load_addr: args.load_addr,
-            entry: Some(entry),
-        })
-    } else if (args.chip.is_some() || args.keymap.is_some())
+    } else if (args.sd.is_some() || args.chip.is_some() || args.keymap.is_some())
         && let Some(saved) = store.active_profile().cloned()
     {
+        // `--sd`/`--chip`/`--keymap` without `--bin`/`--flash`: keep the active
+        // profile's default load/entry address unless explicitly overridden.
         let mut profile = saved;
         if let Some(c) = args.chip {
             profile.chip = c;
@@ -238,13 +241,20 @@ fn build_gui_startup(args: &CliArgs) -> GuiStartup {
         if args.keymap.is_some() {
             profile.keymap = args.keymap.clone();
         }
-        let entry = match profile.mode {
-            BootMode::Stage1BareMetal => args.load_addr,
-            BootMode::Stage2Mocor => mem_map::NOR_BASE,
+        apply_sd_override(&mut profile, args.sd.as_ref());
+        let load_addr = if args.load_addr_explicit {
+            args.load_addr
+        } else {
+            default_profile_load_addr(&profile)
+        };
+        let entry = if args.entry_explicit {
+            args.entry
+        } else {
+            load_addr
         };
         Some(CliBoot {
             profile,
-            load_addr: args.load_addr,
+            load_addr,
             entry: Some(entry),
         })
     } else {

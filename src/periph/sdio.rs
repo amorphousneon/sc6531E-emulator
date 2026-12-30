@@ -5,8 +5,8 @@
 //! `CMD8`, `CMD55`, `ACMD41`, `CMD2`, `CMD3`, `CMD7`, `CMD9`, `CMD16`).
 
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Seek, SeekFrom, Write};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
 pub const REG_SDMA_ADDR: u32 = 0x00;
@@ -23,6 +23,13 @@ pub const REG_CLK_RST_CTRL: u32 = 0x2C;
 pub const REG_INT_STATUS: u32 = 0x30;
 pub const REG_INT_STATUS_EN: u32 = 0x34;
 pub const REG_INT_SIG_EN: u32 = 0x38;
+pub const REG_CAPABILITIES: u32 = 0x40;
+pub const REG_MAX_CURRENT: u32 = 0x48;
+/// Spreadtrum multi-slot interrupt status word (`bit 0` = slot 0 asserting IRQ).
+pub const REG_SLOT_INT_STATUS: u32 = 0x1FC;
+
+/// SC6531E SDIO0 interrupt line: IRQ 40 -> `INTC1` bit 8.
+pub const SDIO0_INTC1_BIT: u32 = 8;
 
 /// `+0x2C` bit flags.
 pub const CLK_INTERNAL_EN: u32 = 1 << 0;
@@ -66,11 +73,17 @@ pub enum SdioAction {
     },
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Sdio {
     regs: HashMap<u32, u32>,
-    /// Optional raw FAT32 SD card image loaded via `--sd <path>`.
+    /// Optional in-memory SD card image (used by unit tests via [`Self::load_image`]).
     pub image: Option<Vec<u8>>,
+    /// Optional backing file handle for streaming sector I/O without loading the whole image.
+    file: Option<File>,
+    /// Byte length of `file` when streaming from disk.
+    file_len: u64,
+    /// Whether `file` was opened writable (false if read-only fallback was used).
+    file_writable: bool,
     /// Optional backing file path for persisting `CMD24`/`CMD25` sector writes to disk.
     pub backing_path: Option<PathBuf>,
     /// Block-addressed SDHC mode (default `true` for `fpdoom`).
@@ -87,6 +100,9 @@ impl Sdio {
         Self {
             regs: HashMap::new(),
             image: None,
+            file: None,
+            file_len: 0,
+            file_writable: false,
             backing_path: None,
             sdhc: true,
             log_unhandled: false,
@@ -99,62 +115,138 @@ impl Sdio {
     /// Load an in-memory SD card image (does not write back to disk).
     pub fn load_image(&mut self, data: Vec<u8>) {
         self.image = Some(data);
+        self.file = None;
+        self.file_len = 0;
+        self.file_writable = false;
         self.backing_path = None;
     }
 
-    /// Load a raw SD card image from disk and persist future `CMD24`/`CMD25` writes back to it.
+    /// Open a raw SD card image from disk for streaming sector reads and write-through persistence.
     pub fn load_image_file(&mut self, path: impl Into<PathBuf>) -> io::Result<()> {
         let path = path.into();
-        let data = fs::read(&path)?;
-        self.image = Some(data);
+        let (file, writable) = match OpenOptions::new().read(true).write(true).open(&path) {
+            Ok(f) => (f, true),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => (File::open(&path)?, false),
+            Err(e) => return Err(e),
+        };
+        let len = file.metadata()?.len();
+        self.image = None;
+        self.file = Some(file);
+        self.file_len = len;
+        self.file_writable = writable;
         self.backing_path = Some(path);
         Ok(())
     }
 
-    /// Write sector bytes into the in-memory image and persist them to `backing_path` if set.
-    /// Returns an I/O error if persisting to disk fails so the bus can surface `INT_ERR`.
-    pub fn write_sectors(&mut self, byte_offset: u64, data: &[u8]) -> io::Result<()> {
-        let Some(img) = &mut self.image else {
-            return Ok(());
-        };
-        let start = byte_offset as usize;
-        if start >= img.len() {
+    /// Total capacity in bytes of the attached card image, if any.
+    pub fn image_len(&self) -> Option<u64> {
+        if let Some(img) = &self.image {
+            Some(img.len() as u64)
+        } else if self.file.is_some() {
+            Some(self.file_len)
+        } else {
+            None
+        }
+    }
+
+    /// Read sector bytes from the attached image (seeking directly when file-backed).
+    /// Bytes past EOF are left zero-filled.
+    pub fn read_sectors(&mut self, byte_offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        if let Some(img) = &self.image {
+            let start = byte_offset as usize;
+            if start < img.len() {
+                let copy_len = (img.len() - start).min(dst.len());
+                dst[..copy_len].copy_from_slice(&img[start..start + copy_len]);
+            }
             return Ok(());
         }
-        let copy_len = (img.len() - start).min(data.len());
-        let slice = &data[..copy_len];
-        img[start..start + copy_len].copy_from_slice(slice);
-
-        if let Some(path) = &self.backing_path {
-            let res = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(path)
-                .and_then(|mut f| {
-                    f.seek(SeekFrom::Start(byte_offset))?;
-                    f.write_all(slice)?;
-                    f.flush()
-                });
-            if let Err(e) = res {
-                eprintln!(
-                    "[SDIO0 WRITE ERR] failed to persist {} bytes at 0x{byte_offset:X} to {}: {e}",
-                    copy_len,
-                    path.display()
-                );
-                return Err(e);
-            }
+        let Some(file) = &mut self.file else {
+            return Ok(());
+        };
+        if byte_offset >= self.file_len {
+            return Ok(());
+        }
+        let to_read = (self.file_len - byte_offset).min(dst.len() as u64) as usize;
+        if let Err(e) = file
+            .seek(SeekFrom::Start(byte_offset))
+            .and_then(|_| file.read_exact(&mut dst[..to_read]))
+        {
+            eprintln!(
+                "[SDIO0 READ ERR] failed to read {to_read} bytes at 0x{byte_offset:X}: {e}"
+            );
+            return Err(e);
         }
         Ok(())
     }
 
-    /// Latch `INT_ERR` in `REG_INT_STATUS` (e.g. after a backing-file write failure).
+    /// Write sector bytes into the in-memory image or directly to the backing file handle.
+    /// Returns an I/O error if persisting to disk fails so the bus can surface `INT_ERR`.
+    pub fn write_sectors(&mut self, byte_offset: u64, data: &[u8]) -> io::Result<()> {
+        if let Some(img) = &mut self.image {
+            let start = byte_offset as usize;
+            if start >= img.len() {
+                return Ok(());
+            }
+            let copy_len = (img.len() - start).min(data.len());
+            img[start..start + copy_len].copy_from_slice(&data[..copy_len]);
+            return Ok(());
+        }
+        let Some(file) = &mut self.file else {
+            return Ok(());
+        };
+        if byte_offset >= self.file_len {
+            return Ok(());
+        }
+        let copy_len = (self.file_len - byte_offset).min(data.len() as u64) as usize;
+        if !self.file_writable {
+            let path = self
+                .backing_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            eprintln!(
+                "[SDIO0 WRITE ERR] backing image {path} is read-only ({copy_len} bytes at 0x{byte_offset:X})"
+            );
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "SD backing image is read-only",
+            ));
+        }
+        let res = file
+            .seek(SeekFrom::Start(byte_offset))
+            .and_then(|_| file.write_all(&data[..copy_len]))
+            .and_then(|_| file.flush());
+        if let Err(e) = res {
+            let path = self
+                .backing_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            eprintln!(
+                "[SDIO0 WRITE ERR] failed to persist {copy_len} bytes at 0x{byte_offset:X} to {path}: {e}"
+            );
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Latch `INT_ERR` in `REG_INT_STATUS` (e.g. after a backing-file I/O failure).
     pub fn set_error_status(&mut self) {
         let cur = *self.regs.get(&REG_INT_STATUS).unwrap_or(&0);
         self.regs.insert(REG_INT_STATUS, cur | INT_ERR);
     }
 
+    /// Whether the SDIO0 controller is asserting its interrupt line (`INTC1` bit 8 / IRQ 40).
+    #[inline]
+    pub fn irq_asserted(&self) -> bool {
+        let sts = *self.regs.get(&REG_INT_STATUS).unwrap_or(&0);
+        let st_en = *self.regs.get(&REG_INT_STATUS_EN).unwrap_or(&0);
+        let sig_en = *self.regs.get(&REG_INT_SIG_EN).unwrap_or(&0);
+        (sts & st_en & sig_en) != 0
+    }
+
     pub fn has_card(&self) -> bool {
-        self.image.is_some()
+        self.image.is_some() || self.file.is_some()
     }
 
     pub fn read32(&mut self, offset: u32) -> u32 {
@@ -171,7 +263,10 @@ impl Sdio {
             | REG_CLK_RST_CTRL
             | REG_INT_STATUS
             | REG_INT_STATUS_EN
-            | REG_INT_SIG_EN => *self.regs.get(&offset).unwrap_or(&0),
+            | REG_INT_SIG_EN
+            | REG_CAPABILITIES
+            | REG_MAX_CURRENT => *self.regs.get(&offset).unwrap_or(&0),
+            REG_SLOT_INT_STATUS => u32::from(self.irq_asserted()),
             REG_PRESENT_STATE => {
                 // Bit 16: card inserted, bit 18: card detect pin level.
                 let mut val = *self.regs.get(&offset).unwrap_or(&0);
@@ -193,6 +288,12 @@ impl Sdio {
         match offset {
             REG_CLK_RST_CTRL => {
                 // Auto-clear software reset bits (24..=26).
+                // Note: SW_RST_CMD/DAT only reset the host controller, not the
+                // card's APP_CMD latch (drivers pulse SW_RST_CMD between CMD55 and ACMD41).
+                if (val & SW_RST_ALL) != 0 {
+                    self.app_cmd = false;
+                    self.regs.insert(REG_INT_STATUS, 0);
+                }
                 let mut next = val & !SW_RST_MASK;
                 // Reflect clock-stable immediately when internal or SD clock is enabled.
                 if (next & (CLK_INTERNAL_EN | CLK_SD_EN)) != 0 {
@@ -254,7 +355,12 @@ impl Sdio {
         }
 
         let blk_reg = *self.regs.get(&REG_BLK_SIZE_CNT).unwrap_or(&0);
-        let raw_size = (blk_reg & 0x0FFF) as usize;
+        // On SC6531E SDIO0, bit 15 encodes a 4096-byte transfer block size.
+        let raw_size = if (blk_reg & 0x8000) != 0 {
+            4096
+        } else {
+            (blk_reg & 0x0FFF) as usize
+        };
         let blk_size = if raw_size == 0 { 512 } else { raw_size };
         let raw_count = ((blk_reg >> 16) & 0xFFFF) as usize;
         let blk_count = if raw_count == 0 { 1 } else { raw_count };
@@ -277,6 +383,13 @@ impl Sdio {
         }
         self.app_cmd = false;
 
+        // Clear upper response words on non-R2 commands so stale CID/CSD data doesn't linger.
+        if !matches!(cmd_idx, 2 | 9) {
+            self.regs.insert(REG_RESP1, 0);
+            self.regs.insert(REG_RESP2, 0);
+            self.regs.insert(REG_RESP3, 0);
+        }
+
         match cmd_idx {
             // Read Single / Multiple Block
             17 | 18 => {
@@ -285,6 +398,11 @@ impl Sdio {
                     return SdioAction::None;
                 }
                 self.regs.insert(REG_RESP0, R1_READY_FOR_DATA);
+                self.regs
+                    .insert(REG_SDMA_ADDR, sdma_addr.wrapping_add(xfer_len as u32));
+                if (val & (1 << 1)) != 0 {
+                    self.regs.insert(REG_BLK_SIZE_CNT, blk_reg & 0x0000_FFFF);
+                }
                 self.regs.insert(
                     REG_INT_STATUS,
                     cur_sts | INT_CMD_COMPLETE | INT_XFER_COMPLETE,
@@ -302,6 +420,11 @@ impl Sdio {
                     return SdioAction::None;
                 }
                 self.regs.insert(REG_RESP0, R1_READY_FOR_DATA);
+                self.regs
+                    .insert(REG_SDMA_ADDR, sdma_addr.wrapping_add(xfer_len as u32));
+                if (val & (1 << 1)) != 0 {
+                    self.regs.insert(REG_BLK_SIZE_CNT, blk_reg & 0x0000_FFFF);
+                }
                 self.regs.insert(
                     REG_INT_STATUS,
                     cur_sts | INT_CMD_COMPLETE | INT_XFER_COMPLETE,
@@ -316,6 +439,10 @@ impl Sdio {
             6 | 12 | 13 | 16 => {
                 self.regs.insert(REG_RESP0, R1_READY_FOR_DATA);
                 let mut flags = INT_CMD_COMPLETE;
+                // R1b commands (e.g. CMD12) signal XFER_COMPLETE when DAT0 busy clears.
+                if (val & 0x0003_0000) == 0x0003_0000 || cmd_idx == 12 {
+                    flags |= INT_XFER_COMPLETE;
+                }
                 // CMD6 (SWITCH_FUNC) passes a 64-byte status buffer (DATA_PRESENT bit 21).
                 let action = if (val & (1 << 21)) != 0 {
                     flags |= INT_XFER_COMPLETE;
@@ -363,18 +490,22 @@ impl Sdio {
                 self.regs.insert(REG_INT_STATUS, cur_sts | INT_CMD_COMPLETE);
                 SdioAction::None
             }
-            // Select/Deselect Card
+            // Select/Deselect Card (R1b when selecting: signal XFER_COMPLETE on busy clear)
             7 => {
                 self.regs.insert(REG_RESP0, 0x0000_0700);
-                self.regs.insert(REG_INT_STATUS, cur_sts | INT_CMD_COMPLETE);
+                let flags = if (val & 0x0003_0000) == 0x0003_0000 {
+                    INT_CMD_COMPLETE | INT_XFER_COMPLETE
+                } else {
+                    INT_CMD_COMPLETE
+                };
+                self.regs.insert(REG_INT_STATUS, cur_sts | flags);
                 SdioAction::None
             }
             // Send CSD (SDHC v2 dummy)
             9 => {
                 let c_size = self
-                    .image
-                    .as_ref()
-                    .map(|img| ((img.len() as u64) / (512 * 1024)).saturating_sub(1) as u32)
+                    .image_len()
+                    .map(|len| (len / (512 * 1024)).saturating_sub(1) as u32)
                     .unwrap_or(0);
                 self.regs.insert(REG_RESP0, 0x0A40_4000);
                 self.regs.insert(REG_RESP1, (c_size << 8) & 0xFFFF_FF00);

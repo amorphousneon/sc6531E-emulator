@@ -4,7 +4,7 @@ use crate::bus::{Bus, mem_map};
 use crate::config::{ChipVariant, KeymapProfile, canonical_to_sc_code};
 use crate::periph::adi::PMIC_INTC1_BIT;
 use crate::periph::display::LcdcRefresh;
-use crate::periph::sdio::SdioAction;
+use crate::periph::sdio::{SDIO0_INTC1_BIT, SdioAction};
 use crate::periph::dsp::{DSP_IRQ_LINE, IPC_RX_IRQ_LINE, IPC_TX_ACK_IRQ_LINE};
 use crate::periph::eic::DIGITAL_EIC_INTC0_BIT;
 use crate::periph::picture::PICTURE_INTC1_BIT;
@@ -12,7 +12,7 @@ use crate::periph::zip::ZIPDEC_INTC1_BIT;
 use crate::periph::{
     Adi, AhbClks, AonApb, AonTimer, CgaClks, DigitalEic, Display, Dsp, Gpio, Intc, Keypad,
     PanelLayout, Picture, Pinmux, Sdio, Sfc, Smc, UsbUdc, ZipAction, ZipDec,
-    sprd_lzma_decompress_checked,
+    sprd_lzma_decompress_checked, sprd_lzma_header_size,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -246,6 +246,13 @@ impl Sc6531eBus {
         );
     }
 
+    /// Synchronize SDIO0 interrupt line 40 onto `INTC1` bit 8.
+    #[inline]
+    pub fn sync_sdio_irq(&mut self) {
+        self.intc1
+            .set_irq(SDIO0_INTC1_BIT, self.sdio.irq_asserted());
+    }
+
     /// Synchronize picture-block IRQ line 38 onto `INTC1` bit 6.
     #[inline]
     pub fn sync_picture_irq(&mut self) {
@@ -417,7 +424,14 @@ impl Sc6531eBus {
             }
             0x2050_03FC if self.chip == ChipVariant::Sc6531ba => 0x6531_0001,
             0x2050_0000..=0x2050_FFFF => self.ahb_clks.read32(addr - mem_map::AHB_CLK_BASE),
-            0x2070_0000..=0x2070_0FFF => self.sdio.read32(addr - mem_map::SDIO0_BASE),
+            0x2070_0000..=0x2070_0FFF => {
+                let off = addr - mem_map::SDIO0_BASE;
+                let v = self.sdio.read32(off);
+                if self.debug_log {
+                    eprintln!("[SDIO R32] pc={:#010x} off={:#05x} val={:#010x}", self.current_pc, off, v);
+                }
+                v
+            }
             0x2080_0000..=0x2080_FFFF => self.display.lcm.read32(addr - mem_map::SPI1_LCM_BASE),
             0x20A0_0000..=0x20A0_0FFF => self.sfc.read32(addr - mem_map::SFC_BASE),
             0x20D0_0000..=0x20D0_FFFF => {
@@ -525,8 +539,13 @@ impl Sc6531eBus {
                 self.ahb_clks.write32(off, val);
             }
             0x2070_0000..=0x2070_0FFF => {
-                let action = self.sdio.write32(addr - mem_map::SDIO0_BASE, val);
+                let off = addr - mem_map::SDIO0_BASE;
+                if self.debug_log {
+                    eprintln!("[SDIO W32] pc={:#010x} off={:#05x} val={:#010x}", self.current_pc, off, val);
+                }
+                let action = self.sdio.write32(off, val);
                 self.handle_sdio_action(action);
+                self.sync_sdio_irq();
             }
             0x2080_0000..=0x2080_FFFF => {
                 let off = addr - mem_map::SPI1_LCM_BASE;
@@ -693,14 +712,20 @@ impl Sc6531eBus {
             if action.buf_len > MAX_ZIP_OUT {
                 (Vec::new(), false)
             } else {
-                let (full, dec_ok) = sprd_lzma_decompress_checked(&src, action.buf_len);
+                // Windowed demand-paging requests may specify a full 4 KiB buffer even
+                // for the final shorter chunk; stop at the 0x5A header's declared length
+                // so the range decoder doesn't overread past EOF and raise bit 25.
+                let target_len = sprd_lzma_header_size(&src)
+                    .filter(|&sz| sz > 0 && sz <= action.buf_len)
+                    .unwrap_or(action.buf_len);
+                let (full, dec_ok) = sprd_lzma_decompress_checked(&src, target_len);
                 for (i, &b) in full.iter().enumerate() {
                     self.write_ram8(action.buf_addr.wrapping_add(i as u32), b);
                 }
                 let start = action.window_off.min(full.len());
                 let end = start.saturating_add(action.dst_len).min(full.len());
                 let slice = full[start..end].to_vec();
-                let ok = dec_ok && full.len() == action.buf_len;
+                let ok = dec_ok && full.len() == target_len;
                 (slice, ok)
             }
         } else if action.dst_len > MAX_ZIP_OUT {
@@ -726,12 +751,8 @@ impl Sc6531eBus {
                 len,
             } => {
                 let mut buf = vec![0u8; len];
-                if let Some(img) = &self.sdio.image {
-                    let start = byte_offset as usize;
-                    if start < img.len() {
-                        let copy_len = (img.len() - start).min(len);
-                        buf[..copy_len].copy_from_slice(&img[start..start + copy_len]);
-                    }
+                if let Err(_e) = self.sdio.read_sectors(byte_offset, &mut buf) {
+                    self.sdio.set_error_status();
                 }
                 for (i, b) in buf.into_iter().enumerate() {
                     self.write_ram8(sdma_addr.wrapping_add(i as u32), b);

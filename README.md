@@ -8,7 +8,7 @@ ARM926EJ-S · ARMv5TE + Thumb-1 + VFPv2 · MOCOR / ThreadX · `eframe` / `egui` 
 
 [![Rust](https://img.shields.io/badge/Rust-2024_edition-DEA584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Dependencies](https://img.shields.io/badge/deps-eframe_%7C_egui_%7C_serde_%7C_serde__json_%7C_toml-4B8BBE?style=flat-square)](Cargo.toml)
-[![Tests](https://img.shields.io/badge/tests-142_passing-2EA44F?style=flat-square)](#testing)
+[![Tests](https://img.shields.io/badge/tests-144_passing-2EA44F?style=flat-square)](#testing)
 [![Build](https://img.shields.io/badge/build-offline-555555?style=flat-square)]()
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square)](LICENSE)
 
@@ -25,7 +25,7 @@ ARM926EJ-S · ARMv5TE + Thumb-1 + VFPv2 · MOCOR / ThreadX · `eframe` / `egui` 
 
 - **Stage 1 — bare-metal `fpdoom` ecosystem (complete, ~72 MIPS):** full chain-boot **`sdboot1.bin → fpmenu.bin → fpdoom.bin / fpj2me.bin`**, running `retris.bin`, Doom 1, and J2ME games (*Blur Racing*, *Assassin's Creed*, *God of War*, …) with write-through FAT32 SDIO0 persistence, dynamic `128×160 ↔ 160×128` LCD geometry, and a pure-Rust decoded block cache (`step_block`, **~71.5–72.7 MIPS** / **~34.4–34.7 ms/frame** on `fpdoom`).
 - **Stage 2 — stock MOCOR / ThreadX cold boot (`SC6531E` & `SC6531BA/DA`):**
-  - **itel it2163 (`SC6531E`):** cold-boots an unmodified 4 MiB `flash.bin` through CP15 MMU, demand-paged ZIPDEC LZMA, SFC/LCDC/`OSD1` capture-to-memory, and live keypad IRQs into the composited **home screen**, 3×3 Menu, Contacts, and dialer.
+  - **itel it2163 (`SC6531E`):** cold-boots an unmodified 4 MiB `flash.bin` through CP15 MMU, demand-paged ZIPDEC LZMA, SFC/LCDC/`OSD1` capture-to-memory, streaming **SDIO0 `E:` FAT32 R/W mounting** (IRQ 40, `R1b`, `File`-backed sector I/O), and live keypad IRQs into the composited **home screen**, 3×3 Menu, Contacts, dialer, and Audio Player track list.
   - **iPro (`SC6531BA`):** cold-boots through shifted ADI/PMIC/RTC/ADC/EIC maps, `0x1000_0000` DSP SHM, `OSD1..OSD3` compositing, and real **hardware JPEG decoding** into the live wallpapered home screen with working keypad navigation.
   - **MIXX (`SC6531BA`, 16 MiB dump):** boots through **pure-Rust VFPv2** (`s0..s31`, lazy `FPEXC.EN` trapping) and **dynamic `240×320`/`320×240` QVGA** LCDC geometry to the boot logo and password prompt.
 - **Decoupled keymaps & matrix editor:** independent from `--chip`, with built-in presets (`sc6531e`, `ipro`, `mixx`), custom `.toml`/`.json` profiles in `~/.config/sc6531e-emu/keymaps/`, live hot-swap without resetting the VM, press-a-key capture, conflict highlighting, and unsaved-changes confirmation.
@@ -82,11 +82,11 @@ flowchart LR
 | `0x2020_0000..=0x2021_FFFF` | **Picture / JPEG** | Zero-dependency HW JPEG decoder (Huffman tables, bit-reversed `QTAB`, separable 8×8 IDCT, all Spreadtrum sampling modes, restart markers, ping-pong bands) + YCbCr/RGB565/RGB32 colour-space converter with crop/bilinear resize/slice accumulation (`INTC1` bit 6 / IRQ 38), with safe bounds/caps |
 | `0x2040_0000..=0x2040_3FFF` | **Bus Monitor** | R/W register backing (`bus_mon`) |
 | `0x2050_0000` | **AHB Clocks** | Clock/power gate R/W registers (`0x2050_03FC = 0x6531_0001` on `SC6531BA`; `0x2050_1040` picture-block resets) |
-| `0x2070_0000` | **SDIO0** | SDHCI/Spreadtrum SDMA block engine (`CMD0/2/3/6/7/8/9/12/13/16/17/18/24/25/55/ACMD41`), fixed 512-byte SDHC sector addressing, 64-byte `CMD6` status write, 16 MiB cap, `INT_ERR` propagation, and write-through `--sd` image persistence |
+| `0x2070_0000` | **SDIO0** | SDHCI/Spreadtrum SDMA block engine (`CMD0/2/3/6/7/8/9/12/13/16/17/18/24/25/55/ACMD41`), `INTC1` bit 8 (IRQ 40) + `SLOT_INT_STATUS` (`+0x1FC`), `R1b` `XFER_COMPLETE`, `SDMA_ADDR` advance & `BLK_COUNT` clear, bit-15 `4096`-byte blocks, fixed 512-byte SDHC addressing, 64-byte `CMD6` status, `INT_ERR` propagation, and streaming `File`-backed R/W persistence |
 | `0x2080_0000` / `0x6000_0000` | **SPI1 / LCM** | LCM bus & window (full 8/16/32-bit packing) routed to **GC9106** (`CASET`, `RASET`, `RAMWR`, `RAMRD`, `MADCTL`, `COLMOD`, `SLPIN`/`SLPOUT`, `DISPON`/`DISPOFF`, `PTLON`/`NORON`, `INVON`/`INVOFF`, `RDDID`, `RDID1..4`, status `0x09..=0x0F`) |
 | `0x20A0_0000` | **SFC** | SPI Flash Controller command engine (`0x9F` JEDEC ID `0xEF4016`, `0x03/0x0B/0x3B/0x6B/0xBB/0xEB` read, `0x02/0x32` in-memory page program, `0x20/0x52/0xD8` erase) |
 | `0x20D0_0000` | **LCDC** | Display controller with `IMG0` (`+0x20`) + `OSD1`/`OSD2`/`OSD3` (`+0x50`/`+0x80`/`+0xB0`, RGB565 & ARGB8888 alpha-blended) routed through CAP (`+0xE0..+0xF0`: capture-to-memory or stream to panel), `LCDC_CTRL` bit-0 enable gating, dynamic `128×160` ↔ `160×128` ↔ `240×320` ↔ `320×240` geometry, partial `ToPanel` windowing, checked pitch math, and frame-end IRQ (`INTC0` bit 22) |
-| `0x20E0_0000` | **ZIPDEC** | Zero-dependency native Rust Spreadtrum `0x5A` LZMA decompressor (direct & windowed modes, 16 MiB output cap, EOF overread detection → error bit 25, `INTC1` bit 13) |
+| `0x20E0_0000` | **ZIPDEC** | Zero-dependency native Rust Spreadtrum `0x5A` LZMA decompressor (direct & windowed modes respecting declared `0x5A` header length on short final chunks, 16 MiB output cap, EOF overread detection → error bit 25, `INTC1` bit 13) |
 | `0x3000_0000` / `0x3010_0000` | **DSP / BT Shared Memory** | Primary boot-ack (`+0xFE0 → +0xFE4 = 1`) & mailbox (`INTC0` bit 21; `0x1000_0000` on `SC6531BA`, sub-word safe) + secondary 64 KiB SHM2 window (`0x3010_0320` ready handshake on `0x8B00_2068` bit 26; BT/CP2 HCI TX `0x3010_0400` / RX `0x3010_05F4` via `0x8B00_0160` bits 12/13 → `INTC0` bits 29/30 without double-ack) |
 | `0x4000_0000` | **Internal SRAM** | 128 KiB (reset SVC stack at `0x4000_2000`, FDL1 at `0x4000_4000`) |
 | `0x6900_0000` | **SPI1** | Direct SPI1 register path (`0xDA..=0xDC` ID probes gated to command mode) |
@@ -296,7 +296,7 @@ cargo build --offline --release
 | :--- | ---: | :--- |
 | `lib` (`src/`) | 62 | CPU/cache/VFP helpers, controller/display, atomic profile persistence + corrupt backup, keymap JSON/TOML/delete-guard, GUI input filters (`SlowMenu`), profile deletion/validation, worker boot/reboot/publish, virtual body pointer handling, native dialog byte/dash parsing, SD editor virtual tree/collision/MBR FAT32 `mtools` packaging and cleanup |
 | `armv5te` | 16 | ARMv5TE/Thumb decoding, DSP ops, CP15 MMU/abort semantics, block-cache execution/IRQ/self-mod regression tests |
-| `sc6531e_bus` | 63 | Peripherals, LCDC/CAP/`OSD1..3`, dynamic QVGA panel, HW JPEG decode/convert, SFC, SDIO/SDHC/CMD6, keypad queues/IRQs, chip-variant keymaps, reversible `ADI` chip switching, timers, AON/ADI/DSP handshakes, and Batch 1 safety/cap regressions |
+| `sc6531e_bus` | 65 | Peripherals, LCDC/CAP/`OSD1..3`, dynamic QVGA panel, HW JPEG decode/convert, SFC, SDIO/SDHC/CMD6/Stage 2 IRQ+`R1b`+streaming `File`, `ZIPDEC` short-chunk `0x5A` header, keypad queues/IRQs, chip-variant keymaps, reversible `ADI` chip switching, timers, AON/ADI/DSP handshakes, and Batch 1 safety/cap regressions |
 | `single_step` | 1 | Optional SingleStepTests/ARM7TDMI harness (runs when JSON vectors are present, skips otherwise) |
 
 ## Project Layout

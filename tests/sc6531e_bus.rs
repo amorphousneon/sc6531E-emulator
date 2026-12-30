@@ -554,6 +554,132 @@ fn sdio0_cmd24_write_persists_to_backing_file() {
 }
 
 #[test]
+fn sdio0_stage2_irq_r1b_sdma_advance_4k_and_streaming_file() {
+    use sc6531e_emu::periph::sdio::SDIO0_INTC1_BIT;
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "sc6531e_sdio_stream_{}.img",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&tmp_path);
+    // 1 MiB image: CSD v2 C_SIZE = (1 MiB / 512 KiB) - 1 = 1.
+    let mut backing = vec![0u8; 1024 * 1024];
+    backing[0..4].copy_from_slice(&0xAA55_1234u32.to_le_bytes());
+    backing[1024..1028].copy_from_slice(&0x8765_4321u32.to_le_bytes());
+    backing[3584..3588].copy_from_slice(&0x0F1E_2D3Cu32.to_le_bytes());
+    std::fs::write(&tmp_path, &backing).expect("create temp stream image");
+
+    let mut bus = Sc6531eBus::new();
+    bus.sdio.log_unhandled = false;
+    bus.sdio.load_image_file(&tmp_path).expect("open stream image");
+    assert!(bus.sdio.has_card());
+    assert!(bus.sdio.image.is_none(), "file-backed image must stream instead of buffering whole file");
+    assert_eq!(bus.sdio.image_len(), Some(1024 * 1024));
+
+    // Capabilities & max-current registers are readable without error.
+    assert_eq!(bus.read32(0x2070_0040), 0);
+    assert_eq!(bus.read32(0x2070_0048), 0);
+
+    // Enable CMD_COMPLETE (bit 0) and XFER_COMPLETE (bit 1) IRQ signaling.
+    bus.write32(0x2070_0034, 0x0000_0003);
+    bus.write32(0x2070_0038, 0x0000_0003);
+    assert_eq!(bus.intc1.irq_raw & (1 << SDIO0_INTC1_BIT), 0);
+
+    // CMD55 -> SW_RST_CMD|SW_RST_DAT -> ACMD41 must preserve app_cmd latch.
+    bus.write32(0x2070_0008, 0);
+    bus.write32(0x2070_000C, 0x371A_0000);
+    assert_ne!(bus.intc1.irq_raw & (1 << SDIO0_INTC1_BIT), 0, "SDIO0 must assert INTC1 bit 8");
+    assert_eq!(bus.read32(0x2070_01FC), 1, "SLOT_INT_STATUS bit 0 must reflect active IRQ");
+    bus.write32(0x2070_0030, 0x0000_0001); // W1C clears IRQ and slot status
+    assert_eq!(bus.intc1.irq_raw & (1 << SDIO0_INTC1_BIT), 0);
+    assert_eq!(bus.read32(0x2070_01FC), 0);
+
+    bus.write32(0x2070_002C, 0x060E_4007); // SW_RST_CMD | SW_RST_DAT
+    bus.write32(0x2070_0008, 0x40FF_8000);
+    bus.write32(0x2070_000C, 0x2902_0000);
+    assert_eq!(bus.read32(0x2070_0010), 0xC0FF_8000, "ACMD41 must survive host SW_RST_CMD");
+    bus.write32(0x2070_0030, 0xFFFF_FFFF);
+
+    // CMD9 computes C_SIZE from file_len (1 MiB -> c_size = 1 -> RESP1 = 0x100).
+    bus.write32(0x2070_000C, 0x0909_0000);
+    assert_eq!(bus.read32(0x2070_0014), 0x0000_0100);
+    bus.write32(0x2070_0030, 0xFFFF_FFFF);
+
+    // CMD7 (R1b) sets CMD_COMPLETE | XFER_COMPLETE and clears stale RESP1..3.
+    bus.write32(0x2070_000C, 0x071B_0000);
+    assert_eq!(bus.read32(0x2070_0030) & 0x3, 0x3);
+    assert_eq!(bus.read32(0x2070_0014), 0);
+    assert_eq!(bus.read32(0x2070_0018), 0);
+    assert_eq!(bus.read32(0x2070_001C), 0);
+    bus.write32(0x2070_0030, 0xFFFF_FFFF);
+
+    // CMD18 multi-block streaming read with BLK_CNT_EN advances SDMA_ADDR and clears BLK_COUNT.
+    bus.write32(0x2070_0000, mem_map::PSRAM_BASE + 0x5000);
+    bus.write32(0x2070_0004, (4 << 16) | 0x7200); // 4 * 512 = 2048 bytes
+    bus.write32(0x2070_0008, 0);
+    bus.write32(0x2070_000C, 0x123A_0033); // CMD18, DMA_EN | BLK_CNT_EN | READ | MULTI
+    assert_eq!(bus.read32(mem_map::PSRAM_BASE + 0x5000), 0xAA55_1234);
+    assert_eq!(bus.read32(mem_map::PSRAM_BASE + 0x5400), 0x8765_4321);
+    assert_eq!(bus.read32(0x2070_0000), mem_map::PSRAM_BASE + 0x5800);
+    assert_eq!(bus.read32(0x2070_0004) >> 16, 0);
+    bus.write32(0x2070_0030, 0xFFFF_FFFF);
+
+    // CMD12 (R1b) sets CMD_COMPLETE | XFER_COMPLETE.
+    bus.write32(0x2070_000C, 0x0C1B_0000);
+    assert_eq!(bus.read32(0x2070_0030) & 0x3, 0x3);
+    bus.write32(0x2070_0030, 0xFFFF_FFFF);
+
+    // Bit-15 4 KiB block-size flag reads full 4096 bytes.
+    bus.write32(0x2070_0000, mem_map::PSRAM_BASE + 0x6000);
+    bus.write32(0x2070_0004, (1 << 16) | 0x8000); // 1 * 4096 bytes
+    bus.write32(0x2070_0008, 0);
+    bus.write32(0x2070_000C, 0x113A_0011);
+    assert_eq!(bus.read32(mem_map::PSRAM_BASE + 0x6000), 0xAA55_1234);
+    assert_eq!(bus.read32(mem_map::PSRAM_BASE + 0x6E00), 0x0F1E_2D3C);
+    assert_eq!(bus.read32(0x2070_0000), mem_map::PSRAM_BASE + 0x7000);
+
+    // SW_RST_ALL clears INT_STATUS and deasserts INTC1 bit 8.
+    bus.write32(0x2070_002C, 0x0100_0000);
+    assert_eq!(bus.read32(0x2070_0030), 0);
+    assert_eq!(bus.intc1.irq_raw & (1 << SDIO0_INTC1_BIT), 0);
+
+    let _ = std::fs::remove_file(&tmp_path);
+}
+
+#[test]
+fn zipdec_windowed_short_chunk_respects_5a_header_size() {
+    use sc6531e_emu::periph::sprd_lzma_header_size;
+
+    let mut hdr = vec![0x5Au8, 0, 0, 0, 1];
+    hdr.extend_from_slice(&0x0488u64.to_le_bytes());
+    assert_eq!(sprd_lzma_header_size(&hdr), Some(0x0488));
+    assert_eq!(sprd_lzma_header_size(&hdr[..12]), None);
+
+    let fw_path = "/home/amorphn/.gemini/antigravity/scratch/sc6531e-rtos-analysis-rockbox-nd-http/build/patched4mbNOUSE.bin";
+    let Ok(fw) = std::fs::read(fw_path) else {
+        return;
+    };
+    let mut bus = Sc6531eBus::new();
+    bus.load_flash(&fw);
+    bus.write32(0x20E0_000C, 0x0028_6008); // short 0x488-byte chunk
+    bus.write32(0x20E0_0014, 0x2DC);
+    bus.write32(0x20E0_001C, mem_map::SRAM_BASE + 0x40C);
+    bus.write32(0x20E0_0020, 0x1000); // full 4 KiB buffer requested
+    bus.write32(0x20E0_0024, 0);
+    bus.write32(0x20E0_0010, mem_map::PSRAM_BASE + 0x003E_7400);
+    bus.write32(0x20E0_0018, 0x400);
+    bus.write32(0x20E0_0008, 0x1F00);
+    bus.write32(0x20E0_0000, 0x05); // CTRL_START | CTRL_WINDOWED
+    assert_eq!(
+        bus.read32(0x20E0_0008) & 0x1F00_0000,
+        0x0100_0000,
+        "short 0x5A chunk must complete with INT_DONE (bit 24), not error bit 25"
+    );
+    assert_eq!(bus.read32(0x20E0_0030), 0x400);
+    assert_eq!(bus.read32(mem_map::PSRAM_BASE + 0x003E_7400), u32::from_le_bytes(*b"Band"));
+}
+
+#[test]
 fn gc9106_rddid_and_rdid4_readback() {
     let mut bus = Sc6531eBus::new();
     let cmd = 0x6000_0000u32;

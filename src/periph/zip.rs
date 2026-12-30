@@ -177,6 +177,18 @@ pub fn sprd_lzma_decompress(chunk: &[u8], expected_size: usize) -> Vec<u8> {
     sprd_lzma_decompress_checked(chunk, expected_size).0
 }
 
+/// Read the declared uncompressed size from a 13-byte Spreadtrum `0x5A` LZMA header.
+#[inline]
+pub fn sprd_lzma_header_size(chunk: &[u8]) -> Option<usize> {
+    if chunk.len() < 13 || chunk[0] != 0x5A {
+        return None;
+    }
+    let sz = u64::from_le_bytes([
+        chunk[5], chunk[6], chunk[7], chunk[8], chunk[9], chunk[10], chunk[11], chunk[12],
+    ]);
+    usize::try_from(sz).ok()
+}
+
 /// Decompress a Spreadtrum `0x5A` LZMA stream, returning `(output, ok)`.
 /// `ok` is `false` if the input header is too short, `expected_size` exceeds
 /// [`MAX_ZIP_OUT`], or the range decoder reads significantly past EOF.

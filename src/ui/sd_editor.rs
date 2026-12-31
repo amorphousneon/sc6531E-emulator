@@ -15,12 +15,15 @@ use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontFamily, FontId, Layout, Margin, Pos2, Rect,
     RichText, Rounding, Sense, Shape, Stroke, Vec2,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MIN_IMAGE_MB: u64 = 32;
@@ -341,6 +344,7 @@ fn scan_dir(path: &Path, origin: EntryOrigin, depth: usize) -> Result<SdDir, Str
         entries.push(entry.map_err(|e| format!("Cannot read folder {}: {e}", path.display()))?);
     }
     entries.sort_by_key(|entry| entry.file_name());
+    let mut seen_ci = HashSet::new();
     for entry in entries {
         let name_os = entry.file_name();
         let name = name_os.to_str().ok_or_else(|| {
@@ -351,6 +355,13 @@ fn scan_dir(path: &Path, origin: EntryOrigin, depth: usize) -> Result<SdDir, Str
             )
         })?;
         validate_entry_name(name).map_err(|err| format!("{err} ({})", entry.path().display()))?;
+        let key_ci = name.to_ascii_lowercase();
+        if !seen_ci.insert(key_ci) {
+            return Err(format!(
+                "Case-insensitive FAT32 name collision for '{name}' in {}",
+                path.display()
+            ));
+        }
         let file_type = entry
             .file_type()
             .map_err(|e| format!("Cannot inspect {}: {e}", entry.path().display()))?;
@@ -526,6 +537,7 @@ fn mkfs_command(program: &str, image: &Path, size_bytes: u64) -> CommandSpec {
                 image.as_os_str().to_os_string(),
                 os("-T"),
                 os(sectors.to_string()),
+                os("--"),
                 os("::"),
             ],
         )
@@ -537,6 +549,7 @@ fn mkfs_command(program: &str, image: &Path, size_bytes: u64) -> CommandSpec {
                 os("-F"),
                 os("32"),
                 os("-C"),
+                os("--"),
                 image.as_os_str().to_os_string(),
                 os(kib.to_string()),
             ],
@@ -555,6 +568,7 @@ fn mcopy_extract_command(
             os("-s"),
             os("-i"),
             mtools_image_arg(image, partition_offset),
+            os("--"),
             os("::/"),
             extract_dir.as_os_str().to_os_string(),
         ],
@@ -571,6 +585,7 @@ fn mmd_command(
         vec![
             os("-i"),
             mtools_image_arg(image, partition_offset),
+            os("--"),
             os(mtools_path(dir_parts)),
         ],
     )
@@ -587,6 +602,7 @@ fn mcopy_file_command(
         vec![
             os("-i"),
             mtools_image_arg(image, partition_offset),
+            os("--"),
             source.as_os_str().to_os_string(),
             os(mtools_path(dest_parts)),
         ],
@@ -689,11 +705,28 @@ fn validate_tree_names(dir: &SdDir) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(test)]
 fn package_tree(tree: &SdDir, size_mb: u64, dest: &Path) -> Result<u64, String> {
+    let cancel = AtomicBool::new(false);
+    package_tree_cancellable(tree, size_mb, dest, &cancel)
+}
+
+fn package_tree_cancellable(
+    tree: &SdDir,
+    size_mb: u64,
+    dest: &Path,
+    cancel: &AtomicBool,
+) -> Result<u64, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Packaging cancelled.".to_string());
+    }
     if size_mb < MIN_IMAGE_MB || size_mb > MAX_IMAGE_MB {
         return Err(format!(
             "Image size must be between {MIN_IMAGE_MB} and {MAX_IMAGE_MB} MB"
         ));
+    }
+    if dest.to_string_lossy().contains("@@") {
+        return Err("Output path cannot contain '@@' (reserved by mtools syntax)".to_string());
     }
     let missing = missing_package_tools();
     if !missing.is_empty() {
@@ -797,10 +830,19 @@ fn package_tree(tree: &SdDir, size_mb: u64, dest: &Path) -> Result<u64, String> 
 
         let partition_offset = Some(MBR_PARTITION_OFFSET);
         for parts in &dirs {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Packaging cancelled.".to_string());
+            }
             execute_spec(&mmd_command(&tmp, partition_offset, parts))?;
         }
         for (parts, file) in &files {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Packaging cancelled.".to_string());
+            }
             execute_spec(&mcopy_file_command(&tmp, partition_offset, &file.source, parts))?;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err("Packaging cancelled.".to_string());
         }
         std::fs::rename(&tmp, dest).map_err(|e| {
             format!(
@@ -826,6 +868,12 @@ fn extract_image_tree(
     partition_offset: Option<u64>,
     extract_dir: &Path,
 ) -> Result<SdDir, String> {
+    if partition_offset.is_some() && image.to_string_lossy().contains("@@") {
+        return Err(format!(
+            "Cannot open MBR image whose path contains '@@' (reserved by mtools): {}",
+            image.display()
+        ));
+    }
     if !tool_exists("mcopy") {
         return Err(mtools_missing_message("mcopy"));
     }
@@ -937,6 +985,8 @@ enum SdTaskResult {
 struct SdTask {
     label: String,
     rx: Receiver<SdTaskResult>,
+    cancel: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
 }
 
 /// What the main app should do after drawing the editor window.
@@ -968,6 +1018,7 @@ pub struct SdEditor {
     new_folder_name: String,
     rename_target: Option<String>,
     rename_text: String,
+    rename_needs_focus: bool,
     image_size_mb: u64,
     open_image_path: Option<PathBuf>,
     save_path_text: String,
@@ -987,6 +1038,7 @@ impl SdEditor {
             new_folder_name: String::new(),
             rename_target: None,
             rename_text: String::new(),
+            rename_needs_focus: false,
             image_size_mb: 32,
             open_image_path: None,
             save_path_text: default_save_path().display().to_string(),
@@ -1164,10 +1216,17 @@ impl SdEditor {
         self.current_dir.clear();
         self.rename_target = None;
         self.rename_text.clear();
+        self.rename_needs_focus = false;
         self.new_folder_name.clear();
         self.open_image_path = Some(source.clone());
-        self.save_path_text = source.display().to_string();
+        let out_of_range = !(MIN_IMAGE_MB..=MAX_IMAGE_MB).contains(&size_mb);
         self.image_size_mb = size_mb.clamp(MIN_IMAGE_MB, MAX_IMAGE_MB);
+        if out_of_range {
+            // Avoid silently truncating/resizing an existing image outside 32..=2048 MB.
+            self.save_path_text.clear();
+        } else {
+            self.save_path_text = source.display().to_string();
+        }
         if let Some(old) = old
             && old != self.work_dir
             && old.exists()
@@ -1175,12 +1234,21 @@ impl SdEditor {
             let _ = std::fs::remove_dir_all(old);
         }
         let stats = self.tree.stats();
-        self.set_success(format!(
-            "Opened {} ({} folders, {} files). Output location set to the opened image; click Package to write changes.",
-            source.display(),
-            stats.dirs,
-            stats.files
-        ));
+        if out_of_range {
+            self.set_error(format!(
+                "Opened {} ({size_mb} MB, {} folders, {} files). Size is outside {MIN_IMAGE_MB}..={MAX_IMAGE_MB} MB, so Save Location was cleared to prevent accidental resize/truncation.",
+                source.display(),
+                stats.dirs,
+                stats.files
+            ));
+        } else {
+            self.set_success(format!(
+                "Opened {} ({} folders, {} files). Output location set to the opened image; click Package to write changes.",
+                source.display(),
+                stats.dirs,
+                stats.files
+            ));
+        }
     }
 
     fn start_open_image(&mut self, ctx: &egui::Context, image: PathBuf) {
@@ -1238,16 +1306,18 @@ impl SdEditor {
         let (tx, rx) = mpsc::channel();
         let repaint_ctx = ctx.clone();
         let task_dir = extract_dir.clone();
-        self.task = Some(SdTask {
-            label: "Extracting image contents…".to_string(),
-            rx,
-        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
         self.set_info(format!(
             "Extracting {} via mcopy (read-only, {layout})…",
             image.display()
         ));
-        std::thread::spawn(move || {
+        let handle = std::thread::spawn(move || {
             let result = match extract_image_tree(&image, partition_offset, &task_dir) {
+                Ok(_tree) if cancel_worker.load(Ordering::Relaxed) => {
+                    let _ = std::fs::remove_dir_all(&task_dir);
+                    SdTaskResult::Failed("Extraction cancelled.".to_string())
+                }
                 Ok(tree) => SdTaskResult::Opened {
                     tree,
                     extract_dir: task_dir,
@@ -1261,6 +1331,12 @@ impl SdEditor {
             };
             let _ = tx.send(result);
             repaint_ctx.request_repaint();
+        });
+        self.task = Some(SdTask {
+            label: "Extracting image contents…".to_string(),
+            rx,
+            cancel,
+            handle: Some(handle),
         });
     }
 
@@ -1290,23 +1366,25 @@ impl SdEditor {
             self.set_error(package_tools_error(&missing));
             return;
         }
+        if dest.to_string_lossy().contains("@@") {
+            self.set_error("Output path cannot contain '@@' (reserved by mtools syntax).");
+            return;
+        }
         self.save_path_text = dest.display().to_string();
         let tree = self.tree.clone();
         let size_mb = self.image_size_mb;
         let out_path = dest.clone();
         let (tx, rx) = mpsc::channel();
         let repaint_ctx = ctx.clone();
-        self.task = Some(SdTask {
-            label: "Packaging FAT32 image…".to_string(),
-            rx,
-        });
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
         self.set_info(format!(
             "Packaging {} MB FAT32 image to {} (existing output untouched until atomic replace)…",
             size_mb,
             dest.display()
         ));
-        std::thread::spawn(move || {
-            let result = match package_tree(&tree, size_mb, &out_path) {
+        let handle = std::thread::spawn(move || {
+            let result = match package_tree_cancellable(&tree, size_mb, &out_path, &cancel_worker) {
                 Ok(size_bytes) => SdTaskResult::Packaged {
                     path: out_path,
                     attach,
@@ -1316,6 +1394,12 @@ impl SdEditor {
             };
             let _ = tx.send(result);
             repaint_ctx.request_repaint();
+        });
+        self.task = Some(SdTask {
+            label: "Packaging FAT32 image…".to_string(),
+            rx,
+            cancel,
+            handle: Some(handle),
         });
     }
 
@@ -2004,8 +2088,9 @@ impl SdEditor {
                                                 .margin(Margin::symmetric(4.0, 2.0))
                                                 .hint_text("new name"),
                                             );
-                                            if !resp.has_focus() {
+                                            if self.rename_needs_focus {
                                                 resp.request_focus();
+                                                self.rename_needs_focus = false;
                                             }
                                         } else if is_dir {
                                             let label = ui
@@ -2223,6 +2308,7 @@ impl SdEditor {
         if let Some(new_name) = rename_start {
             self.rename_text = new_name.clone();
             self.rename_target = Some(new_name);
+            self.rename_needs_focus = true;
         }
         if rename_cancel
             || ui.input(|i| i.key_pressed(egui::Key::Escape))
@@ -2230,8 +2316,10 @@ impl SdEditor {
         {
             self.rename_target = None;
             self.rename_text.clear();
+            self.rename_needs_focus = false;
         }
         if rename_commit.is_none()
+            && !create_folder_clicked
             && self.rename_target.is_some()
             && ui.input(|i| i.key_pressed(egui::Key::Enter))
         {
@@ -2511,6 +2599,12 @@ impl Default for SdEditor {
 
 impl Drop for SdEditor {
     fn drop(&mut self) {
+        if let Some(mut task) = self.task.take() {
+            task.cancel.store(true, Ordering::Relaxed);
+            if let Some(handle) = task.handle.take() {
+                let _ = handle.join();
+            }
+        }
         if !self.work_dir.as_os_str().is_empty() {
             let _ = std::fs::remove_dir_all(&self.work_dir);
         }
@@ -2621,6 +2715,21 @@ mod tests {
     }
 
     #[test]
+    fn scan_dir_rejects_case_insensitive_collision() {
+        let dir = std::env::temp_dir().join(format!(
+            "sc6531e_sd_ci_{}_{}",
+            std::process::id(),
+            unique_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("File.txt"), "a").unwrap();
+        std::fs::write(dir.join("file.txt"), "b").unwrap();
+        let err = scan_dir(&dir, EntryOrigin::Staged, 0).unwrap_err();
+        assert!(err.contains("Case-insensitive"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn validates_fat32_entry_names() {
         for valid in ["a.txt", "folder name", "mixed-CASE.bin", "数据.txt", "a+b,c;=[]"] {
             assert!(validate_entry_name(valid).is_ok(), "{valid} should be valid");
@@ -2663,14 +2772,14 @@ mod tests {
         assert_eq!(mkfs.program, "mkfs.vfat");
         assert_eq!(
             mkfs.args,
-            vec_os(&["-F", "32", "-C", "/tmp/sd card.img", "32768"])
+            vec_os(&["-F", "32", "-C", "--", "/tmp/sd card.img", "32768"])
         );
 
         let mformat = mkfs_command("mformat", image, 64 * 1024 * 1024);
         assert_eq!(mformat.program, "mformat");
         assert_eq!(
             mformat.args,
-            vec_os(&["-C", "-F", "-i", "/tmp/sd card.img", "-T", "131072", "::"])
+            vec_os(&["-C", "-F", "-i", "/tmp/sd card.img", "-T", "131072", "--", "::"])
         );
 
         let extract =
@@ -2678,7 +2787,7 @@ mod tests {
         assert_eq!(extract.program, "mcopy");
         assert_eq!(
             extract.args,
-            vec_os(&["-s", "-i", "/tmp/sd card.img", "::/", "/tmp/extract dir"])
+            vec_os(&["-s", "-i", "/tmp/sd card.img", "--", "::/", "/tmp/extract dir"])
         );
         let extract_mbr = mcopy_extract_command(
             image,
@@ -2691,6 +2800,7 @@ mod tests {
                 "-s",
                 "-i",
                 "/tmp/sd card.img@@1048576",
+                "--",
                 "::/",
                 "/tmp/extract dir",
             ])
@@ -2701,12 +2811,12 @@ mod tests {
         assert_eq!(mmd.program, "mmd");
         assert_eq!(
             mmd.args,
-            vec_os(&["-i", "/tmp/sd card.img@@1048576", "::/sub dir/deep"])
+            vec_os(&["-i", "/tmp/sd card.img@@1048576", "--", "::/sub dir/deep"])
         );
         let mmd_super = mmd_command(image, None, &dir_parts);
         assert_eq!(
             mmd_super.args,
-            vec_os(&["-i", "/tmp/sd card.img", "::/sub dir/deep"])
+            vec_os(&["-i", "/tmp/sd card.img", "--", "::/sub dir/deep"])
         );
 
         let source = Path::new("/tmp/source dir/hello world.txt");
@@ -2718,6 +2828,7 @@ mod tests {
             vec_os(&[
                 "-i",
                 "/tmp/sd card.img",
+                "--",
                 "/tmp/source dir/hello world.txt",
                 "::/sub dir/hello world.txt",
             ])
@@ -2729,6 +2840,7 @@ mod tests {
             vec_os(&[
                 "-i",
                 "/tmp/sd card.img@@1048576",
+                "--",
                 "/tmp/source dir/hello world.txt",
                 "::/sub dir/hello world.txt",
             ])

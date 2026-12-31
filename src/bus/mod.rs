@@ -29,6 +29,8 @@ pub mod mem_map {
     pub const ZIPDEC_BASE: u32 = 0x20E0_0000;
     pub const LCM_WINDOW_BASE: u32 = 0x6000_0000;
     pub const DSP_SHM_BASE: u32 = 0x3000_0000;
+    /// SC6531BA/DA DSP shared-memory window (replaces `DSP_SHM_BASE`).
+    pub const DSP_SHM_BA_BASE: u32 = 0x1000_0000;
     pub const SPI1_BASE: u32 = 0x6900_0000;
 
     pub const INTC0_BASE: u32 = 0x8000_0000;

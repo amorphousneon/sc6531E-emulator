@@ -221,11 +221,17 @@ impl Dsp {
 
     /// Handle writes to `0x8B00_0160`:
     /// - Clears asserted DSP/CP→ARM status bits (W1C: DSP bits 2/3, CP RX bit 14, CP TX-ack bit 15).
-    /// - Dispatches ARM→CP IPC doorbell bits 12 (`ARM_RX_ACK`) and 13 (`ARM_TX_DOORBELL`).
+    /// - Dispatches ARM→CP IPC doorbell bits 12 (`ARM_RX_ACK`) and 13 (`ARM_TX_DOORBELL`),
+    ///   except never re-asserts `CP_TX_ACK` / re-sends HCI replies when bit 15 is cleared
+    ///   in the same write.
     pub fn write_int_clr(&mut self, val: u32) {
         self.int_sts &= !(val & !(INT_IPC_ARM_RX_ACK | INT_IPC_ARM_TX_DOORBELL));
-        if (val & (INT_IPC_ARM_RX_ACK | INT_IPC_ARM_TX_DOORBELL)) != 0 {
-            self.write_int_set(val);
+        let mut forward = val & INT_IPC_ARM_RX_ACK;
+        if (val & INT_IPC_ARM_TX_DOORBELL) != 0 && (val & INT_IPC_CP_TX_ACK) == 0 {
+            forward |= INT_IPC_ARM_TX_DOORBELL;
+        }
+        if forward != 0 {
+            self.write_int_set(forward);
         }
     }
 }

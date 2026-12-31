@@ -26,8 +26,33 @@ pub struct DialogPathsResult {
 enum PickSpec {
     ImageFile,
     SaveImage { suggested_name: String },
+    KeymapFile,
+    SaveKeymap { suggested_name: String },
     Directory { title: String },
     MultipleFiles,
+}
+
+/// Launch a non-blocking native open dialog filtered to `*.json` / `*.toml`.
+pub fn pick_keymap_file_async(
+    ctx: egui::Context,
+    start_dir: Option<PathBuf>,
+) -> Receiver<DialogPathsResult> {
+    spawn_paths_pick(ctx, start_dir, PickSpec::KeymapFile)
+}
+
+/// Launch a non-blocking native save dialog for a custom keymap file.
+pub fn pick_save_keymap_async(
+    ctx: egui::Context,
+    start_dir: Option<PathBuf>,
+    suggested_name: impl Into<String>,
+) -> Receiver<DialogPathsResult> {
+    spawn_paths_pick(
+        ctx,
+        start_dir,
+        PickSpec::SaveKeymap {
+            suggested_name: suggested_name.into(),
+        },
+    )
 }
 
 /// Launch a non-blocking native open dialog filtered to `*.img`.
@@ -110,6 +135,8 @@ fn paths_dialog_title(spec: &PickSpec) -> &str {
     match spec {
         PickSpec::ImageFile => "Select FAT32 .img image",
         PickSpec::SaveImage { .. } => "Save FAT32 SD image as",
+        PickSpec::KeymapFile => "Load custom keymap (.toml / .json)",
+        PickSpec::SaveKeymap { .. } => "Save custom keymap as",
         PickSpec::Directory { title } => title,
         PickSpec::MultipleFiles => "Add files to SD image",
     }
@@ -123,6 +150,74 @@ fn start_with_slash(start: &Path) -> String {
     dir
 }
 
+fn sanitize_kdialog_path(path: &Path) -> std::ffi::OsString {
+    if let Some(s) = path.to_str()
+        && path.is_relative()
+        && s.starts_with('-')
+    {
+        return Path::new(".").join(path).into_os_string();
+    }
+    path.as_os_str().to_os_string()
+}
+
+fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: std::time::Duration,
+) -> io::Result<std::process::Output> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stdout_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = stderr_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_thread.join();
+                    let _ = err_thread.join();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "file dialog timed out",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+const DIALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 fn try_kdialog_paths(start_dir: Option<&Path>, spec: &PickSpec) -> Result<Vec<PathBuf>, String> {
     let start = dialog_start(start_dir);
     let mut cmd = Command::new("kdialog");
@@ -130,28 +225,41 @@ fn try_kdialog_paths(start_dir: Option<&Path>, spec: &PickSpec) -> Result<Vec<Pa
     match spec {
         PickSpec::ImageFile => {
             cmd.arg("--getopenfilename")
-                .arg(&start)
+                .arg(sanitize_kdialog_path(&start))
                 .arg("*.img|SD card images (*.img)");
         }
         PickSpec::SaveImage { suggested_name } => {
             let mut suggested = start.clone();
             suggested.push(suggested_name);
             cmd.arg("--getsavefilename")
-                .arg(&suggested)
+                .arg(sanitize_kdialog_path(&suggested))
                 .arg("*.img|SD card images (*.img)");
         }
+        PickSpec::KeymapFile => {
+            cmd.arg("--getopenfilename")
+                .arg(sanitize_kdialog_path(&start))
+                .arg("*.toml *.json|Keymap files (*.toml *.json)");
+        }
+        PickSpec::SaveKeymap { suggested_name } => {
+            let mut suggested = start.clone();
+            suggested.push(suggested_name);
+            cmd.arg("--getsavefilename")
+                .arg(sanitize_kdialog_path(&suggested))
+                .arg("*.toml *.json|Keymap files (*.toml *.json)");
+        }
         PickSpec::Directory { .. } => {
-            cmd.arg("--getexistingdirectory").arg(&start);
+            cmd.arg("--getexistingdirectory")
+                .arg(sanitize_kdialog_path(&start));
         }
         PickSpec::MultipleFiles => {
             cmd.arg("--multiple")
                 .arg("--separate-output")
                 .arg("--getopenfilename")
-                .arg(&start)
+                .arg(sanitize_kdialog_path(&start))
                 .arg("*|All files (*)");
         }
     }
-    interpret_paths("kdialog", cmd.output())
+    interpret_paths("kdialog", run_command_with_timeout(cmd, DIALOG_TIMEOUT), b'\n')
 }
 
 fn try_zenity_paths(start_dir: Option<&Path>, spec: &PickSpec) -> Result<Vec<PathBuf>, String> {
@@ -171,31 +279,76 @@ fn try_zenity_paths(start_dir: Option<&Path>, spec: &PickSpec) -> Result<Vec<Pat
                 .arg("--file-filter=SD card images (*.img) | *.img");
             cmd.arg(format!("--filename={}", suggested.display()));
         }
+        PickSpec::KeymapFile => {
+            cmd.arg("--file-filter=Keymap files (*.toml, *.json) | *.toml *.json");
+            cmd.arg(format!("--filename={}", start_with_slash(&start)));
+        }
+        PickSpec::SaveKeymap { suggested_name } => {
+            let suggested = start.join(suggested_name);
+            cmd.arg("--save")
+                .arg("--confirm-overwrite")
+                .arg("--file-filter=Keymap files (*.toml, *.json) | *.toml *.json");
+            cmd.arg(format!("--filename={}", suggested.display()));
+        }
         PickSpec::Directory { .. } => {
             cmd.arg("--directory");
             cmd.arg(format!("--filename={}", start_with_slash(&start)));
         }
         PickSpec::MultipleFiles => {
             cmd.arg("--multiple")
-                .arg("--separate-output")
+                .arg("--separator=\0")
                 .arg("--file-filter=All files | *");
             cmd.arg(format!("--filename={}", start_with_slash(&start)));
         }
     }
-    interpret_paths("zenity", cmd.output())
+    let sep = if matches!(spec, PickSpec::MultipleFiles) {
+        b'\0'
+    } else {
+        b'\n'
+    };
+    interpret_paths("zenity", run_command_with_timeout(cmd, DIALOG_TIMEOUT), sep)
 }
 
-fn parse_path_lines(text: &str) -> Vec<PathBuf> {
-    text.lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(PathBuf::from)
+fn bytes_to_path(bytes: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(OsString::from_vec(bytes.to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
+    }
+}
+
+fn parse_path_bytes(bytes: &[u8], sep: u8) -> Vec<PathBuf> {
+    bytes
+        .split(|&b| b == sep)
+        .filter_map(|part| {
+            let part = if sep == b'\n' {
+                part.strip_suffix(b"\r").unwrap_or(part)
+            } else {
+                part
+            };
+            if part.is_empty() || part.iter().all(|b| b.is_ascii_whitespace()) {
+                None
+            } else {
+                Some(bytes_to_path(part))
+            }
+        })
         .collect()
+}
+
+#[cfg(test)]
+fn parse_path_lines(text: &str) -> Vec<PathBuf> {
+    parse_path_bytes(text.as_bytes(), b'\n')
 }
 
 fn interpret_paths(
     program: &str,
     output: io::Result<std::process::Output>,
+    sep: u8,
 ) -> Result<Vec<PathBuf>, String> {
     let output = output.map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
@@ -205,7 +358,7 @@ fn interpret_paths(
         }
     })?;
     if output.status.success() {
-        Ok(parse_path_lines(&String::from_utf8_lossy(&output.stdout)))
+        Ok(parse_path_bytes(&output.stdout, sep))
     } else if output.status.code() == Some(1) {
         // Standard cancel/escape exit code for both kdialog and zenity.
         Ok(Vec::new())
@@ -238,6 +391,25 @@ mod tests {
                 PathBuf::from("/tmp/a b.bin"),
                 PathBuf::from("/tmp/c d.bin")
             ]
+        );
+    }
+
+    #[test]
+    fn parse_path_bytes_preserves_spaces_newlines_and_dash_guard() {
+        assert_eq!(
+            parse_path_bytes(b"/tmp/ lead.bin\n/tmp/trail.bin \n", b'\n'),
+            vec![
+                PathBuf::from("/tmp/ lead.bin"),
+                PathBuf::from("/tmp/trail.bin "),
+            ]
+        );
+        assert_eq!(
+            parse_path_bytes(b"/tmp/a\nb.bin\0/tmp/c.bin\0", b'\0'),
+            vec![PathBuf::from("/tmp/a\nb.bin"), PathBuf::from("/tmp/c.bin")]
+        );
+        assert_eq!(
+            sanitize_kdialog_path(Path::new("-weird.bin")),
+            std::ffi::OsString::from("./-weird.bin")
         );
     }
 }
@@ -292,14 +464,13 @@ fn dialog_start(start_dir: Option<&Path>) -> PathBuf {
 
 fn try_kdialog(start_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
     let start = dialog_start(start_dir);
-    let output = Command::new("kdialog")
-        .arg("--title")
+    let mut cmd = Command::new("kdialog");
+    cmd.arg("--title")
         .arg("Select .bin or .img file")
         .arg("--getopenfilename")
-        .arg(&start)
-        .arg("*.bin *.img|Binary files (*.bin *.img)")
-        .output();
-    interpret_output("kdialog", output)
+        .arg(sanitize_kdialog_path(&start))
+        .arg("*.bin *.img|Binary files (*.bin *.img)");
+    interpret_output("kdialog", run_command_with_timeout(cmd, DIALOG_TIMEOUT))
 }
 
 fn try_zenity(start_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
@@ -313,7 +484,7 @@ fn try_zenity(start_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
         dir.push('/');
     }
     cmd.arg(format!("--filename={dir}"));
-    interpret_output("zenity", cmd.output())
+    interpret_output("zenity", run_command_with_timeout(cmd, DIALOG_TIMEOUT))
 }
 
 fn interpret_output(
@@ -328,13 +499,7 @@ fn interpret_output(
         }
     })?;
     if output.status.success() {
-        let text = String::from_utf8_lossy(&output.stdout);
-        let trimmed = text.trim();
-        if trimmed.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some(PathBuf::from(trimmed)))
-        }
+        Ok(parse_path_bytes(&output.stdout, b'\n').into_iter().next())
     } else if output.status.code() == Some(1) {
         // Standard cancel/escape exit code for both kdialog and zenity.
         Ok(None)

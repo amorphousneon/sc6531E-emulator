@@ -9,6 +9,9 @@ use std::path::Path;
 pub const FB_WIDTH: usize = 128;
 pub const FB_HEIGHT: usize = 160;
 pub const FB_PIXELS: usize = FB_WIDTH * FB_HEIGHT; // 20,480 (128x160 or 160x128)
+pub const QVGA_WIDTH: usize = 240;
+pub const QVGA_HEIGHT: usize = 320;
+pub const MAX_FB_PIXELS: usize = QVGA_WIDTH * QVGA_HEIGHT; // 76,800 (240x320 or 320x240)
 
 /// Panel geometry mode (supports portrait `128×160` and landscape `160×128`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -56,6 +59,17 @@ pub struct Gc9106 {
     cur_col: u16,
     cur_row: u16,
     pub madctl: u8,
+    /// Latched once `LCDC` reports `disp_w > 160 || disp_h > 160` so partial QVGA
+    /// refreshes keep `240×320` / `320×240` geometry without shrinking back.
+    qvga: bool,
+    /// Tracks whether the active panel orientation is landscape (set from full-frame
+    /// `LCDC` `disp_size` or `MADCTL` `MV` bit so partial refreshes keep orientation).
+    landscape: bool,
+    pub sleeping: bool,
+    pub display_on: bool,
+    pub inverted: bool,
+    pub partial_mode: bool,
+    pub colmod: u8,
 }
 
 impl Default for Gc9106 {
@@ -67,7 +81,7 @@ impl Default for Gc9106 {
 impl Gc9106 {
     pub fn new() -> Self {
         Self {
-            framebuffer: vec![0u16; FB_PIXELS],
+            framebuffer: vec![0u16; MAX_FB_PIXELS],
             fb_width: FB_WIDTH,
             fb_height: FB_HEIGHT,
             layout_mode: PanelLayout::Auto,
@@ -84,6 +98,13 @@ impl Gc9106 {
             cur_col: 0,
             cur_row: 0,
             madctl: 0,
+            qvga: false,
+            landscape: false,
+            sleeping: false,
+            display_on: true,
+            inverted: false,
+            partial_mode: false,
+            colmod: 0x05,
         }
     }
 
@@ -94,7 +115,16 @@ impl Gc9106 {
             PanelLayout::Portrait128x160 => (FB_WIDTH, FB_HEIGHT),
             PanelLayout::Landscape160x128 => (FB_HEIGHT, FB_WIDTH),
             PanelLayout::Auto => {
-                if lcdc_width_hint > FB_WIDTH || (self.madctl & 0x20) != 0 {
+                if self.qvga {
+                    if lcdc_width_hint > QVGA_WIDTH || self.landscape || (self.madctl & 0x20) != 0 {
+                        (QVGA_HEIGHT, QVGA_WIDTH)
+                    } else {
+                        (QVGA_WIDTH, QVGA_HEIGHT)
+                    }
+                } else if lcdc_width_hint > FB_WIDTH
+                    || self.landscape
+                    || (self.madctl & 0x20) != 0
+                {
                     (FB_HEIGHT, FB_WIDTH)
                 } else {
                     (FB_WIDTH, FB_HEIGHT)
@@ -103,25 +133,64 @@ impl Gc9106 {
         }
     }
 
-    /// Update active framebuffer dimensions (both `128×160` and `160×128` fit `FB_PIXELS`).
+    /// Resolve effective `(width, height)` from `LCDC` `disp_size` (never `pitch`),
+    /// latching QVGA mode once `disp_w > 160 || disp_h > 160` in `Auto`, and clearing
+    /// it if a full `128×160` / `160×128` frame arrives later.
+    pub fn effective_dims_for(&mut self, disp_w: usize, disp_h: usize) -> (usize, usize) {
+        if self.layout_mode == PanelLayout::Auto {
+            if disp_w > FB_HEIGHT || disp_h > FB_HEIGHT {
+                self.qvga = true;
+                if disp_w >= QVGA_WIDTH && disp_h >= QVGA_WIDTH {
+                    self.landscape = disp_w > disp_h;
+                }
+            } else if (disp_w == FB_WIDTH && disp_h == FB_HEIGHT)
+                || (disp_w == FB_HEIGHT && disp_h == FB_WIDTH)
+            {
+                self.qvga = false;
+                self.landscape = disp_w > disp_h;
+            } else if disp_w >= FB_WIDTH && disp_h >= FB_WIDTH {
+                self.landscape = disp_w > disp_h;
+            }
+        }
+        self.effective_dims(disp_w)
+    }
+
+    /// Update active framebuffer dimensions (fits up to `240×320` / `320×240`).
     pub fn set_dims(&mut self, w: usize, h: usize) {
-        debug_assert!(w * h <= self.framebuffer.len());
+        let max_px = self.framebuffer.len();
+        let (w, h) = if w == 0 || h == 0 {
+            (FB_WIDTH, FB_HEIGHT)
+        } else if w.saturating_mul(h) > max_px {
+            if w > h {
+                (QVGA_HEIGHT, QVGA_WIDTH)
+            } else {
+                (QVGA_WIDTH, QVGA_HEIGHT)
+            }
+        } else {
+            (w, h)
+        };
         let dims_changed = self.fb_width != w || self.fb_height != h;
         self.fb_width = w;
         self.fb_height = h;
         let max_c = w.saturating_sub(1) as u16;
         let max_r = h.saturating_sub(1) as u16;
         if dims_changed {
-            self.col_start = 0;
-            self.col_end = max_c;
-            self.row_start = 0;
-            self.row_end = max_r;
+            // Preserve valid pre-programmed QVGA CASET/RASET windows set before
+            // the first LCDC refresh promotes fb_width/fb_height.
+            if self.col_end > max_c || self.row_end > max_r {
+                self.col_start = 0;
+                self.col_end = max_c;
+                self.row_start = 0;
+                self.row_end = max_r;
+            }
         } else {
             self.col_start = self.col_start.min(max_c);
             self.col_end = self.col_end.min(max_c).max(self.col_start);
             self.row_start = self.row_start.min(max_r);
             self.row_end = self.row_end.min(max_r).max(self.row_start);
         }
+        self.cur_col = self.cur_col.min(max_c);
+        self.cur_row = self.cur_row.min(max_r);
     }
 
     pub fn write_cmd(&mut self, cmd: u8) {
@@ -132,14 +201,53 @@ impl Gc9106 {
         self.pending_hi = None;
         self.writing_ram = cmd == 0x2C;
         match cmd {
-            0x2C => {
-                self.cur_col = self.col_start;
-                self.cur_row = self.row_start;
-            }
             // RDDID (0x04) and RDID4 (0xD3): dummy + 0x00, 0x91, 0x06 (GC9106 ID 0x009106).
             0x04 | 0xD3 => {
                 self.read_buf.extend_from_slice(&[0x00, 0x00, 0x91, 0x06]);
             }
+            // RDDST (0x09) and panel status reads (0x0A..=0x0F).
+            0x09 => {
+                let b1 = (u8::from(!self.sleeping) << 4) | (u8::from(self.partial_mode) << 2);
+                let b2 = u8::from(self.display_on) << 2 | u8::from(self.inverted) << 5;
+                self.read_buf.extend_from_slice(&[0x00, 0x80, b1, b2, 0x00]);
+            }
+            0x0A => {
+                let pm = 0x08 | (u8::from(!self.sleeping) << 4) | (u8::from(self.display_on) << 2);
+                self.read_buf.extend_from_slice(&[0x00, pm]);
+            }
+            0x0B => self.read_buf.extend_from_slice(&[0x00, self.madctl]),
+            0x0C => self.read_buf.extend_from_slice(&[0x00, self.colmod]),
+            0x0D..=0x0F => self.read_buf.extend_from_slice(&[0x00, 0x00]),
+            0x10 => self.sleeping = true,
+            0x11 => self.sleeping = false,
+            0x12 => self.partial_mode = true,
+            0x13 => self.partial_mode = false,
+            0x20 => self.inverted = false,
+            0x21 => self.inverted = true,
+            0x28 => self.display_on = false,
+            0x29 => self.display_on = true,
+            0x2C => {
+                self.cur_col = self.col_start;
+                self.cur_row = self.row_start;
+            }
+            0x2E => {
+                // RAMRD: dummy byte followed by current pixel in RGB565 (or 0 if out of range).
+                let idx = (self.cur_row as usize)
+                    .saturating_mul(self.fb_width)
+                    .saturating_add(self.cur_col as usize);
+                let px = self.framebuffer.get(idx).copied().unwrap_or(0);
+                self.read_buf.extend_from_slice(&[0x00, (px >> 8) as u8, px as u8]);
+            }
+            0x30 => {
+                // PTLAR: partial area parameters accepted via push_param.
+            }
+            0x3A => {
+                // COLMOD: pixel format parameter accepted via push_param.
+            }
+            // RDID1..3 (0xDA..=0xDC)
+            0xDA => self.read_buf.push(0x00),
+            0xDB => self.read_buf.push(0x91),
+            0xDC => self.read_buf.push(0x06),
             _ => {}
         }
     }
@@ -188,19 +296,28 @@ impl Gc9106 {
         self.params.push(byte);
         match self.cmd {
             0x2A if self.params.len() == 4 => {
-                // CASET: column address set
+                // CASET: allow up to QVGA bounds in Auto before first LCDC refresh so
+                // pre-programmed QVGA windows survive promotion; clamp otherwise.
                 let s = ((self.params[0] as u16) << 8) | (self.params[1] as u16);
                 let e = ((self.params[2] as u16) << 8) | (self.params[3] as u16);
-                let max_c = self.fb_width.saturating_sub(1) as u16;
+                let max_c = if self.layout_mode == PanelLayout::Auto && !self.qvga {
+                    (QVGA_HEIGHT - 1) as u16
+                } else {
+                    self.fb_width.saturating_sub(1) as u16
+                };
                 self.col_start = s.min(max_c);
                 self.col_end = e.min(max_c).max(self.col_start);
                 self.cur_col = self.col_start;
             }
             0x2B if self.params.len() == 4 => {
-                // RASET: row address set
+                // RASET: allow up to QVGA bounds in Auto before first LCDC refresh.
                 let s = ((self.params[0] as u16) << 8) | (self.params[1] as u16);
                 let e = ((self.params[2] as u16) << 8) | (self.params[3] as u16);
-                let max_r = self.fb_height.saturating_sub(1) as u16;
+                let max_r = if self.layout_mode == PanelLayout::Auto && !self.qvga {
+                    (QVGA_HEIGHT - 1) as u16
+                } else {
+                    self.fb_height.saturating_sub(1) as u16
+                };
                 self.row_start = s.min(max_r);
                 self.row_end = e.min(max_r).max(self.row_start);
                 self.cur_row = self.row_start;
@@ -209,17 +326,27 @@ impl Gc9106 {
                 // MADCTL: memory data access control; MV (bit 5) swaps W/H in Auto mode.
                 self.madctl = self.params[0];
                 if self.layout_mode == PanelLayout::Auto {
+                    self.landscape = (self.madctl & 0x20) != 0;
                     let (w, h) = self.effective_dims(0);
                     self.set_dims(w, h);
                 }
+            }
+            0x3A if self.params.len() == 1 => {
+                self.colmod = self.params[0];
             }
             _ => {}
         }
     }
 
     fn put_pixel(&mut self, rgb565: u16) {
-        let mut x = self.cur_col as usize;
-        let mut y = self.cur_row as usize;
+        let max_c = self.fb_width.saturating_sub(1) as u16;
+        let max_r = self.fb_height.saturating_sub(1) as u16;
+        let cs = self.col_start.min(max_c);
+        let ce = self.col_end.min(max_c).max(cs);
+        let rs = self.row_start.min(max_r);
+        let re = self.row_end.min(max_r).max(rs);
+        let mut x = self.cur_col.clamp(cs, ce) as usize;
+        let mut y = self.cur_row.clamp(rs, re) as usize;
 
         // Basic MADCTL mirroring support (MY = bit 7, MX = bit 6).
         if (self.madctl & 0x40) != 0 {
@@ -232,14 +359,14 @@ impl Gc9106 {
             self.framebuffer[y * self.fb_width + x] = rgb565;
         }
 
-        if self.cur_col < self.col_end {
-            self.cur_col += 1;
+        if self.cur_col < ce {
+            self.cur_col = self.cur_col.max(cs) + 1;
         } else {
-            self.cur_col = self.col_start;
-            if self.cur_row < self.row_end {
-                self.cur_row += 1;
+            self.cur_col = cs;
+            if self.cur_row < re {
+                self.cur_row = self.cur_row.max(rs) + 1;
             } else {
-                self.cur_row = self.row_start;
+                self.cur_row = rs;
             }
         }
     }
@@ -248,7 +375,7 @@ impl Gc9106 {
     pub fn to_rgba8(&self, out: &mut Vec<u8>) -> (usize, usize) {
         let w = self.fb_width;
         let h = self.fb_height;
-        let count = w * h;
+        let count = w.saturating_mul(h).min(self.framebuffer.len());
         out.resize(count * 4, 0);
         for (dst, &px) in out[..count * 4].chunks_exact_mut(4).zip(self.framebuffer[..count].iter()) {
             dst[0] = RGB5_LUT[((px >> 11) & 0x1F) as usize];
@@ -263,7 +390,7 @@ impl Gc9106 {
     pub fn write_ppm(&self, path: &Path) -> io::Result<()> {
         let w = self.fb_width;
         let h = self.fb_height;
-        let count = w * h;
+        let count = w.saturating_mul(h).min(self.framebuffer.len());
         let mut f = File::create(path)?;
         write!(f, "P6\n{w} {h}\n255\n")?;
         let mut rgb = Vec::with_capacity(count * 3);
@@ -344,7 +471,7 @@ pub enum OsdFormat {
     Argb8888,
 }
 
-/// Active `OSD1` overlay descriptor (`LCDC+0x50..+0x68`).
+/// Active `OSD` overlay descriptor (`LCDC+0x50`/`+0x80`/`+0xB0`, stride `0x30`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct OsdLayer {
     pub format: OsdFormat,
@@ -385,15 +512,19 @@ pub struct LcdcRefresh {
     pub layer_enabled: bool,
     pub disp_w: usize,
     pub disp_h: usize,
+    pub lcm_start_x: usize,
+    pub lcm_start_y: usize,
     pub base_addr: u32,
     pub width: usize,
     pub height: usize,
     pub pitch: usize,
     pub dst_x: usize,
     pub dst_y: usize,
-    pub osd1: Option<OsdLayer>,
+    pub osd: [Option<OsdLayer>; 3],
     pub capture: CaptureMode,
 }
+
+const MAX_LCDC_PITCH: usize = 4096;
 
 #[inline]
 fn rgb888_to_rgb565(c: u32) -> u16 {
@@ -411,6 +542,46 @@ impl Lcdc {
     #[inline]
     pub const fn irq_asserted(&self) -> bool {
         (self.irq_raw & self.irq_en) != 0
+    }
+
+    fn parse_osd(&self, base_off: u32, disp_size: u32) -> Option<OsdLayer> {
+        let osd_ctrl = *self.regs.get(&base_off).unwrap_or(&0);
+        if (osd_ctrl & 1) == 0 {
+            return None;
+        }
+        let &word_addr = self.regs.get(&(base_off + 0x04))?;
+        let base_addr = word_addr.wrapping_shl(2);
+        if !(0x0400_0000..0x1440_0000).contains(&base_addr) {
+            return None;
+        }
+        let size = *self.regs.get(&(base_off + 0x0C)).unwrap_or(&disp_size);
+        let width = (size & 0xFFFF).clamp(1, QVGA_HEIGHT as u32) as usize;
+        let height = ((size >> 16) & 0xFFFF).clamp(1, QVGA_HEIGHT as u32) as usize;
+        let pitch_raw = *self.regs.get(&(base_off + 0x10)).unwrap_or(&(width as u32)) as usize;
+        let pitch = if pitch_raw == 0 {
+            width
+        } else {
+            pitch_raw.min(MAX_LCDC_PITCH)
+        };
+        let pos = *self.regs.get(&(base_off + 0x14)).unwrap_or(&0);
+        let dst_x = (pos & 0xFFFF) as usize;
+        let dst_y = ((pos >> 16) & 0xFFFF) as usize;
+        let alpha = (*self.regs.get(&(base_off + 0x18)).unwrap_or(&0xFF) & 0xFF) as u8;
+        let format = if (osd_ctrl & 0x30) == 0x30 {
+            OsdFormat::Argb8888
+        } else {
+            OsdFormat::Rgb565
+        };
+        Some(OsdLayer {
+            format,
+            base_addr,
+            width,
+            height,
+            pitch,
+            dst_x,
+            dst_y,
+            alpha,
+        })
     }
 
     pub fn read32(&self, offset: u32) -> u32 {
@@ -452,7 +623,7 @@ impl Lcdc {
             }
             _ => {}
         }
-        if offset == 0x00 && (val & (1 << 3)) != 0 {
+        if offset == 0x00 && (val & (1 << 3)) != 0 && (val & 1) != 0 {
             self.irq_raw |= 1;
             // CAP block (`+0xE0..+0xF0`, fpdoom `lcdc_base_t.cap` / nokia105 `lcd.py`):
             // bit 0 = 1 captures the composed picture to memory at `base_addr << 2`;
@@ -470,8 +641,8 @@ impl Lcdc {
                         .regs
                         .get(&0xEC)
                         .unwrap_or(&((FB_HEIGHT as u32) << 16 | FB_WIDTH as u32));
-                    let w = (size & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
-                    let h = ((size >> 16) & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
+                    let w = (size & 0xFFFF).clamp(1, QVGA_HEIGHT as u32) as usize;
+                    let h = ((size >> 16) & 0xFFFF).clamp(1, QVGA_HEIGHT as u32) as usize;
                     let pitch_raw =
                         *self.regs.get(&0xF0).unwrap_or(&(w as u32)) as usize;
                     CaptureMode::ToMemory {
@@ -481,7 +652,11 @@ impl Lcdc {
                         y: ((start >> 16) & 0xFFF) as usize,
                         w,
                         h,
-                        pitch: if pitch_raw == 0 { w } else { pitch_raw },
+                        pitch: if pitch_raw == 0 {
+                            w
+                        } else {
+                            pitch_raw.min(MAX_LCDC_PITCH)
+                        },
                     }
                 } else if cap_addr == crate::bus::mem_map::SPI1_BASE
                     || (cap_addr & !0xFF_FFFF) == 0x6000_0000
@@ -495,62 +670,36 @@ impl Lcdc {
                 .regs
                 .get(&0x04)
                 .unwrap_or(&((FB_HEIGHT as u32) << 16 | FB_WIDTH as u32));
-            let disp_w = (disp_size & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
-            let disp_h = ((disp_size >> 16) & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
+            let disp_w = (disp_size & 0xFFFF).clamp(1, QVGA_HEIGHT as u32) as usize;
+            let disp_h = ((disp_size >> 16) & 0xFFFF).clamp(1, QVGA_HEIGHT as u32) as usize;
+            let lcm_start = *self.regs.get(&0x08).unwrap_or(&0);
+            let lcm_start_x = (lcm_start & 0xFFFF) as usize;
+            let lcm_start_y = ((lcm_start >> 16) & 0xFFFF) as usize;
             let bg_color = rgb888_to_rgb565(*self.regs.get(&0x10).unwrap_or(&0));
             let img_ctrl = *self.regs.get(&0x20).unwrap_or(&0);
-            let osd1 = {
-                let osd_ctrl = *self.regs.get(&0x50).unwrap_or(&0);
-                if (osd_ctrl & 1) != 0
-                    && let Some(&word_addr) = self.regs.get(&0x54)
-                {
-                    let base_addr = word_addr.wrapping_shl(2);
-                    if (0x0400_0000..0x1440_0000).contains(&base_addr) {
-                        let size = *self.regs.get(&0x5C).unwrap_or(&disp_size);
-                        let width = (size & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
-                        let height = ((size >> 16) & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
-                        let pitch_raw = *self.regs.get(&0x60).unwrap_or(&(width as u32)) as usize;
-                        let pitch = if pitch_raw == 0 { width } else { pitch_raw };
-                        let pos = *self.regs.get(&0x64).unwrap_or(&0);
-                        let dst_x = (pos & 0xFFFF) as usize;
-                        let dst_y = ((pos >> 16) & 0xFFFF) as usize;
-                        let alpha = (*self.regs.get(&0x68).unwrap_or(&0xFF) & 0xFF) as u8;
-                        let format = if (osd_ctrl & 0x30) == 0x30 {
-                            OsdFormat::Argb8888
-                        } else {
-                            OsdFormat::Rgb565
-                        };
-                        Some(OsdLayer {
-                            format,
-                            base_addr,
-                            width,
-                            height,
-                            pitch,
-                            dst_x,
-                            dst_y,
-                            alpha,
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
+            let osd = [
+                self.parse_osd(0x50, disp_size),
+                self.parse_osd(0x80, disp_size),
+                self.parse_osd(0xB0, disp_size),
+            ];
             let refresh = if let Some(&word_addr) = self.regs.get(&0x24) {
                 let base_addr = word_addr.wrapping_shl(2);
                 if (0x0400_0000..0x1440_0000).contains(&base_addr) {
                     let size = *self.regs.get(&0x2C).unwrap_or(&disp_size);
-                    let width = (size & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
-                    let height = ((size >> 16) & 0xFFFF).clamp(1, FB_HEIGHT as u32) as usize;
+                    let width = (size & 0xFFFF).clamp(1, QVGA_HEIGHT as u32) as usize;
+                    let height = ((size >> 16) & 0xFFFF).clamp(1, QVGA_HEIGHT as u32) as usize;
                     let pitch_raw = *self.regs.get(&0x30).unwrap_or(&(width as u32)) as usize;
-                    let pitch = if pitch_raw == 0 { width } else { pitch_raw };
+                    let pitch = if pitch_raw == 0 {
+                        width
+                    } else {
+                        pitch_raw.min(MAX_LCDC_PITCH)
+                    };
                     let pos = *self.regs.get(&0x34).unwrap_or(&0);
                     let dst_x = (pos & 0xFFFF) as usize;
                     let dst_y = ((pos >> 16) & 0xFFFF) as usize;
                     let img_is_full_argb_base = (img_ctrl & 1) == 0
                         && (img_ctrl & 0x30) == 0x10
-                        && osd1.is_some_and(|o| {
+                        && osd[0].is_some_and(|o| {
                             o.format == OsdFormat::Argb8888
                                 && o.dst_x == 0
                                 && o.dst_y == 0
@@ -562,13 +711,15 @@ impl Lcdc {
                         layer_enabled: (img_ctrl & 1) != 0 || img_is_full_argb_base,
                         disp_w,
                         disp_h,
+                        lcm_start_x,
+                        lcm_start_y,
                         base_addr,
                         width,
                         height,
                         pitch,
                         dst_x,
                         dst_y,
-                        osd1,
+                        osd,
                         capture,
                     }
                 } else {
@@ -577,13 +728,15 @@ impl Lcdc {
                         layer_enabled: false,
                         disp_w,
                         disp_h,
+                        lcm_start_x,
+                        lcm_start_y,
                         base_addr: 0,
                         width: 0,
                         height: 0,
                         pitch: 0,
                         dst_x: 0,
                         dst_y: 0,
-                        osd1,
+                        osd,
                         capture,
                     }
                 }
@@ -603,13 +756,15 @@ impl Lcdc {
                         layer_enabled: true,
                         disp_w,
                         disp_h,
+                        lcm_start_x,
+                        lcm_start_y,
                         base_addr: addr,
                         width: disp_w,
                         height: disp_h,
                         pitch: disp_w,
                         dst_x: 0,
                         dst_y: 0,
-                        osd1,
+                        osd,
                         capture,
                     }
                 } else {
@@ -618,13 +773,15 @@ impl Lcdc {
                         layer_enabled: false,
                         disp_w,
                         disp_h,
+                        lcm_start_x,
+                        lcm_start_y,
                         base_addr: 0,
                         width: 0,
                         height: 0,
                         pitch: 0,
                         dst_x: 0,
                         dst_y: 0,
-                        osd1,
+                        osd,
                         capture,
                     }
                 }
@@ -672,14 +829,11 @@ impl Display {
         if offset == 0x00 {
             let ctl64 = *self.spi1_regs.get(&0x64).unwrap_or(&0);
             let ctl54 = *self.spi1_regs.get(&0x54).unwrap_or(&0);
-            if (ctl64 & 1) != 0 {
+            if (ctl64 & 1) != 0 && (ctl54 & 0x8000) == 0 {
                 let cmd_hi = (val >> 8) as u8;
                 match cmd_hi {
-                    0xDA => self.gc9106.set_read_bytes(&[0x00]),
-                    0xDB => self.gc9106.set_read_bytes(&[0x91]),
-                    0xDC => self.gc9106.set_read_bytes(&[0x06]),
-                    _ if (ctl54 & 0x8000) == 0 => self.gc9106.write_cmd(val as u8),
-                    _ => self.gc9106.write_data8(val as u8),
+                    0xDA..=0xDC => self.gc9106.write_cmd(cmd_hi),
+                    _ => self.gc9106.write_cmd(val as u8),
                 }
             } else if (ctl54 & 0x8000) == 0 {
                 self.gc9106.write_cmd(val as u8);

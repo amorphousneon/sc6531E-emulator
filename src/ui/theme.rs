@@ -19,7 +19,9 @@ pub const CANVAS: Color32 = Color32::from_rgb(0x11, 0x13, 0x17);
 /// Toolbar, status bar, and modal window surface.
 pub const PANEL: Color32 = Color32::from_rgb(0x17, 0x1A, 0x20);
 /// Raised cards, buttons, and section surfaces.
-pub const CARD: Color32 = Color32::from_rgb(0x20, 0x24, 0x2C);
+pub const CARD: Color32 = Color32::from_rgb(0x1E, 0x22, 0x2A);
+/// Subtle recessed toolbar sub-strip surface.
+pub const SUBBAR: Color32 = Color32::from_rgb(0x13, 0x16, 0x1B);
 /// Hovered controls and list rows.
 pub const HOVER: Color32 = Color32::from_rgb(0x2B, 0x31, 0x3C);
 /// Hairline borders.
@@ -89,10 +91,10 @@ pub fn apply(ctx: &egui::Context) {
     );
 
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
-    style.spacing.button_padding = Vec2::new(12.0, 6.0);
-    style.spacing.window_margin = Margin::symmetric(14.0, 12.0);
+    style.spacing.button_padding = Vec2::new(12.0, 6.5);
+    style.spacing.window_margin = Margin::symmetric(16.0, 14.0);
     style.spacing.menu_margin = Margin::same(8.0);
-    style.spacing.interact_size = Vec2::new(64.0, 30.0);
+    style.spacing.interact_size = Vec2::new(60.0, 28.0);
     style.spacing.scroll.bar_width = 8.0;
     style.interaction.tooltip_delay = 0.35;
 
@@ -346,6 +348,37 @@ fn fill_inner_width(ui: &mut Ui) {
     }
 }
 
+/// Small inline status pill used in the bottom telemetry bar (`label` + monospace `value`).
+pub fn status_metric(ui: &mut Ui, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.add(
+            Label::new(RichText::new(label).size(10.0).color(Color32::from_rgb(0x6D, 0x77, 0x87)).strong())
+                .selectable(false)
+                .wrap(false),
+        );
+        ui.add(
+            Label::new(RichText::new(value).monospace().size(11.0).color(TEXT))
+                .selectable(false)
+                .wrap(false),
+        );
+    });
+}
+
+/// Subtle uppercase micro-label used in toolbar groups.
+pub fn group_label(ui: &mut Ui, text: &str) {
+    ui.add(
+        Label::new(
+            RichText::new(text)
+                .size(10.0)
+                .color(Color32::from_rgb(0x73, 0x7D, 0x8E))
+                .strong(),
+        )
+        .selectable(false)
+        .wrap(false),
+    );
+}
+
 /// Rounded matte card with a muted section title.
 pub fn section_card<R>(
     ui: &mut Ui,
@@ -355,8 +388,8 @@ pub fn section_card<R>(
     egui::Frame::none()
         .fill(CARD)
         .stroke(Stroke::new(1.0_f32, BORDER))
-        .rounding(Rounding::same(8.0))
-        .inner_margin(Margin::symmetric(12.0, 7.0))
+        .rounding(Rounding::same(9.0))
+        .inner_margin(Margin::symmetric(14.0, 10.0))
         .show(ui, |ui| {
             fill_inner_width(ui);
             if !title.is_empty() {
@@ -364,7 +397,7 @@ pub fn section_card<R>(
                     Label::new(RichText::new(title).size(11.0).color(MUTED).strong())
                         .selectable(false),
                 );
-                ui.add_space(4.0);
+                ui.add_space(6.0);
             }
             add_contents(ui)
         })

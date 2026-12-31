@@ -16,6 +16,8 @@
 //! - `0x8200_1414`: `BLOCK_RESET` (bit 3 = reset PMIC EIC)
 //! - `0x8200_1588`: `PWR_PROTECT` (write `0x6E7F` to unlock -> reads `0x8000`)
 
+use crate::config::ChipVariant;
+
 pub const SC1161_CHIP_ID: u32 = 0x1161_A000;
 pub const ANALOG_WINDOW_OFFSET: u32 = 0x1000;
 pub const ANALOG_SIZE: usize = 0x1000; // covers 0x8200_1000..=0x8200_1FFF
@@ -81,10 +83,13 @@ const PWR_KEY: u16 = 0x6E7F;
 pub const DEFAULT_VBAT_RAW: u16 = 3338;
 /// Default battery temperature NTC ADC reading (within MOCOR's 985..1058 window).
 pub const DEFAULT_TEMP_RAW: u16 = 0x0400;
+pub const ANA_ADC_BASE_E: usize = 0x300;
+pub const ANA_ADC_BASE_BA: usize = 0x680;
 
 /// ADI bridge with SC1161 / PMIC analog register bank (`0x8200_1000..=0x8200_1FFF`).
 #[derive(Clone, Debug)]
 pub struct Adi {
+    pub chip: ChipVariant,
     analog: Vec<u8>,
     last_rd_cmd: u32,
     last_rd_data: u32,
@@ -105,6 +110,7 @@ impl Default for Adi {
 impl Adi {
     pub fn new() -> Self {
         let mut adi = Self {
+            chip: ChipVariant::Sc6531e,
             analog: vec![0u8; ANALOG_SIZE],
             last_rd_cmd: 0,
             last_rd_data: 0,
@@ -116,18 +122,25 @@ impl Adi {
             eic_latched: 0,
             eic_armed: 0,
         };
-        // Preload SC1161 ID 0x1161_A000 at 0x8200_1400 (low/high halfwords -> LE u32 = 0x1161_A000)
-        // and mirror high halfword 0x1161 at 0x8200_1404 for 16-bit spaced ID probes.
+        adi.apply_e_defaults();
+        adi
+    }
+
+    fn apply_e_defaults(&mut self) {
         let id = SC1161_CHIP_ID.to_le_bytes();
-        adi.analog[ANA_CHIP_ID_LOW..ANA_CHIP_ID_LOW + 4].copy_from_slice(&id);
-        adi.analog[ANA_CHIP_ID_HIGH..ANA_CHIP_ID_HIGH + 2].copy_from_slice(&id[2..4]);
+        self.analog[ANA_CHIP_ID_LOW..ANA_CHIP_ID_LOW + 4].copy_from_slice(&id);
+        self.analog[ANA_CHIP_ID_HIGH..ANA_CHIP_ID_HIGH + 2].copy_from_slice(&id[2..4]);
         // Keep Stage 1 SC6530/6531-style 0x0000/0x0004 indirect probe working too.
-        adi.analog[0..4].copy_from_slice(&id);
-        adi.analog[4..6].copy_from_slice(&id[2..4]);
+        self.analog[0..4].copy_from_slice(&id);
+        self.analog[4..6].copy_from_slice(&id[2..4]);
+
+        // Clear SC6531BA-shifted RTC defaults when returning to SC6531E.
+        self.write_analog16(0x650, 0);
+        self.write_analog16(0x60C, 0);
 
         // RTC spare register: high byte 0xBB marks time as valid; default day 2023-01-01 (0x20D1).
-        adi.write_analog16(ANA_RTC_SPARE, 0xBB00);
-        adi.write_analog16(ANA_RTC_COUNT_BASE + 0x0C, 0x20D1);
+        self.write_analog16(ANA_RTC_SPARE, 0xBB00);
+        self.write_analog16(ANA_RTC_COUNT_BASE + 0x0C, 0x20D1);
 
         // Default power-on LDO supply registers (from nokia105-emu adi.py).
         for (off, val) in [
@@ -146,10 +159,48 @@ impl Adi {
             (0x480, 0xD2),
             (0x490, 0x3C),
         ] {
-            adi.write_analog16(off, val);
+            self.write_analog16(off, val);
         }
+        // Assert power key (PBINT) on cold boot (per nokia105-emu docs/BOOT.md).
+        self.eic_inputs = EIC_PBINT;
+        self.eic_latched = 0;
+        self.eic_armed = 0;
+    }
 
-        adi
+    fn apply_ba_defaults(&mut self) {
+        // Clear SC6531E LDO defaults (overlapping BA WDG 0x480..=0x4B0) and E-offset RTC preloads.
+        for off in [
+            0x18C, 0x1D0, 0x4A8, 0x4A0, 0x470, 0x498, 0x468, 0x478,
+            0x45C, 0x43C, 0x488, 0x544, 0x444, 0x450, 0x480, 0x490,
+        ] {
+            self.write_analog16(off, 0);
+        }
+        // SC6531BA RTC defaults at 0x600 (shifted +0x480 from SC6531E).
+        self.write_analog16(0x650, 0xBB00);
+        self.write_analog16(0x60C, 0x20D1);
+        // Match 0x76b0..0x76ce halfword order: (read16(0x1000) << 16) | read16(0x1004).
+        self.write_analog16(0x000, (SC1161_CHIP_ID >> 16) as u16);
+        self.write_analog16(0x002, 0);
+        self.write_analog16(0x004, SC1161_CHIP_ID as u16);
+        // SC6531BA PBINT (bit 3) is active-low (0 = pressed, 1 = released).
+        // Match SC6531E cold-boot behavior by asserting PBINT on power-on; Stage 1
+        // callers explicitly invoke `set_power_key(false)` to release it.
+        self.eic_inputs = 0;
+        self.eic_latched = 0;
+        self.eic_armed = 0;
+    }
+
+    /// SC6531BA/DA shifts the ADI control registers up by `+0x10`.
+    fn control_offset(&self, offset: u32) -> u32 {
+        if self.chip == ChipVariant::Sc6531ba {
+            match offset {
+                0x18 => 0x08,
+                0x1C => 0x0C,
+                other => other,
+            }
+        } else {
+            offset
+        }
     }
 
     pub fn read32(&self, offset: u32) -> u32 {
@@ -157,9 +208,11 @@ impl Adi {
             let ana_off = (offset - ANALOG_WINDOW_OFFSET) as usize;
             return self.read_analog_dynamic32(ana_off);
         }
-        match offset {
+        match self.control_offset(offset) {
             // FIFO status: bit 21 = 1 (empty), bit 22 = 0 (not full).
             0x04 => 1 << 21,
+            // SC6531BA/DA ADI FIFO status: bit 8 = empty/done, bit 9 = 0 (not full)
+            0x20 if self.chip == ChipVariant::Sc6531ba => 1 << 8,
             0x08 => self.last_rd_cmd,
             // Bit 31 = 0 (not busy), bits 27..16 = echoed offset, low 16 bits = read value.
             0x0C => ((self.last_rd_cmd & 0x0FFF) << 16) | (self.last_rd_data & 0x0000_FFFF),
@@ -181,7 +234,7 @@ impl Adi {
             self.write_analog_with_hooks(ana_off, val, true);
             return;
         }
-        if offset == 0x08 {
+        if self.control_offset(offset) == 0x08 {
             self.last_rd_cmd = val;
             let addr = (val as usize) & (ANALOG_SIZE - 2);
             self.last_rd_data = self.read_analog_dynamic16(addr) as u32;
@@ -204,12 +257,73 @@ impl Adi {
         (((n + 1) * CAL_HZ) / 32_768) as u32
     }
 
+    #[inline]
+    fn adc_base(&self) -> usize {
+        match self.chip {
+            ChipVariant::Sc6531e => ANA_ADC_BASE_E,
+            ChipVariant::Sc6531ba => ANA_ADC_BASE_BA,
+        }
+    }
+
     fn adc_result(&self) -> u16 {
-        let channel = self.read_analog16(ANA_ADC_CHANNEL) & 0x1F;
+        let channel = self.read_analog16(self.adc_base() + 0x04) & 0x1F;
         match channel {
             0 => DEFAULT_TEMP_RAW,
             2 => DEFAULT_VBAT_RAW,
+            5 if self.chip == ChipVariant::Sc6531ba => DEFAULT_VBAT_RAW,
             _ => 0,
+        }
+    }
+
+    #[inline]
+    fn ana_int_sts_off(&self) -> usize {
+        match self.chip {
+            ChipVariant::Sc6531ba => 0x5A0,
+            _ => ANA_INT_STS,
+        }
+    }
+
+    #[inline]
+    fn ana_int_en_off(&self) -> usize {
+        match self.chip {
+            ChipVariant::Sc6531ba => 0x5A8,
+            _ => ANA_INT_EN,
+        }
+    }
+
+    #[inline]
+    fn pbint_mask(&self) -> u16 {
+        match self.chip {
+            ChipVariant::Sc6531ba => 1 << 3,
+            _ => EIC_PBINT,
+        }
+    }
+
+    #[inline]
+    fn rtc_base(&self) -> usize {
+        match self.chip {
+            ChipVariant::Sc6531ba => 0x600,
+            _ => ANA_RTC_COUNT_BASE,
+        }
+    }
+
+    #[inline]
+    fn eic_base(&self) -> usize {
+        match self.chip {
+            ChipVariant::Sc6531ba => 0x900,
+            _ => ANA_EIC_DATA,
+        }
+    }
+
+    /// Switch chip variant and restore that variant's default analog preloads.
+    pub fn set_chip(&mut self, chip: ChipVariant) {
+        if self.chip == chip {
+            return;
+        }
+        self.chip = chip;
+        match chip {
+            ChipVariant::Sc6531e => self.apply_e_defaults(),
+            ChipVariant::Sc6531ba => self.apply_ba_defaults(),
         }
     }
 
@@ -227,22 +341,27 @@ impl Adi {
 
     /// Set or clear the power key (`PBINT`, bit 1) on the PMIC EIC.
     pub fn set_power_key(&mut self, pressed: bool) {
-        if pressed {
-            self.eic_inputs |= EIC_PBINT;
+        let pbint = self.pbint_mask();
+        let high = match self.chip {
+            ChipVariant::Sc6531ba => !pressed,
+            _ => pressed,
+        };
+        if high {
+            self.eic_inputs |= pbint;
         } else {
-            self.eic_inputs &= !EIC_PBINT;
+            self.eic_inputs &= !pbint;
         }
         self.update_eic();
     }
 
     #[inline]
     fn eic_masked(&self) -> u16 {
-        self.eic_latched & self.read_analog16(ANA_EIC_IE)
+        self.eic_latched & self.read_analog16(self.eic_base() + 0x18)
     }
 
     #[inline]
     fn rtc_masked(&self) -> u16 {
-        self.rtc_int_sts & self.read_analog16(ANA_RTC_INT_EN)
+        self.rtc_int_sts & self.read_analog16(self.rtc_base() + 0x30)
     }
 
     #[inline]
@@ -254,7 +373,7 @@ impl Adi {
         if self.eic_masked() != 0 {
             raw |= ANA_INT_EIC;
         }
-        raw & self.read_analog16(ANA_INT_EN)
+        raw & self.read_analog16(self.ana_int_en_off())
     }
 
     /// Whether the PMIC analog interrupt line (`INTC1` bit 4 / IRQ 36) is asserted.
@@ -264,7 +383,7 @@ impl Adi {
     }
 
     fn update_eic(&mut self) {
-        let iev = self.read_analog16(ANA_EIC_IEV);
+        let iev = self.read_analog16(self.eic_base() + 0x14);
         let matching = self.eic_armed & !(self.eic_inputs ^ iev);
         if matching != 0 {
             self.eic_armed &= !matching;
@@ -273,10 +392,11 @@ impl Adi {
     }
 
     fn reset_eic(&mut self) {
-        for off in [ANA_EIC_DMSK, ANA_EIC_IEV, ANA_EIC_IE] {
+        let eic = self.eic_base();
+        for off in [eic + 0x04, eic + 0x14, eic + 0x18] {
             self.write_analog16(off, 0);
         }
-        for off in (ANA_EIC_TIME_BASE..ANA_EIC_TIME_END).step_by(4) {
+        for off in (eic + 0x40..eic + 0x80).step_by(4) {
             self.write_analog16(off, 0);
         }
         self.eic_latched = 0;
@@ -284,20 +404,22 @@ impl Adi {
     }
 
     fn read_analog_dynamic16(&self, off: usize) -> u16 {
+        let rtc = self.rtc_base();
+        let eic = self.eic_base();
         match off {
-            ANA_INT_STS => self.ana_int_sts(),
+            x if x == self.ana_int_sts_off() => self.ana_int_sts(),
             ANA_CAL_DONE => self.cal_done,
             ANA_CAL_LO => self.cal_ticks() as u16,
             ANA_CAL_HI => (self.cal_ticks() >> 16) as u16,
             ANA_CAL_BUSY => self.read_analog16(ANA_CAL_BUSY) & !1,
-            ANA_RTC_INT_STS => self.rtc_int_sts,
-            ANA_RTC_INT_CLR => 0,
-            ANA_EIC_DATA => self.eic_inputs & self.read_analog16(ANA_EIC_DMSK),
-            ANA_EIC_RIS => self.eic_latched,
-            ANA_EIC_MIS => self.eic_masked(),
-            ANA_EIC_IC | ANA_EIC_TRIG => 0,
-            ANA_ADC_DONE => self.adc_done,
-            ANA_ADC_RESULT => self.adc_result() & 0x0FFF,
+            x if x == rtc + 0x34 => self.rtc_int_sts,
+            x if x == rtc + 0x38 => 0,
+            x if x == eic + 0x00 => self.eic_inputs & self.read_analog16(eic + 0x04),
+            x if x == eic + 0x1C => self.eic_latched,
+            x if x == eic + 0x20 => self.eic_masked(),
+            x if x == eic + 0x24 || x == eic + 0x28 => 0,
+            x if x == self.adc_base() + 0x5C => self.adc_done,
+            x if x == self.adc_base() + 0x4C => self.adc_result() & 0x0FFF,
             ANA_CODEC => {
                 let mut v = self.read_analog16(ANA_CODEC);
                 if (v & (1 << 15)) != 0 {
@@ -308,7 +430,7 @@ impl Adi {
                 }
                 v
             }
-            ANA_PWR_PROTECT => {
+            ANA_PWR_PROTECT if self.chip != ChipVariant::Sc6531ba => {
                 if self.read_analog16(ANA_PWR_PROTECT) == PWR_KEY {
                     0x8000
                 } else {
@@ -328,47 +450,54 @@ impl Adi {
     fn write_analog_with_hooks(&mut self, off: usize, val: u32, is_u32: bool) {
         if is_u32 {
             self.write_analog32(off, val);
+            self.apply_analog_hook(off, val as u16);
+            self.apply_analog_hook(off + 2, (val >> 16) as u16);
         } else {
             self.write_analog16(off, val as u16);
+            self.apply_analog_hook(off, val as u16);
         }
-        let v16 = val as u16;
+    }
+
+    fn apply_analog_hook(&mut self, off: usize, v16: u16) {
+        let rtc = self.rtc_base();
+        let eic = self.eic_base();
         match off {
             ANA_CAL_START => self.cal_done |= v16 & 1,
             ANA_CAL_CLR => self.cal_done &= !v16,
-            // RTC time field writes (0x1190/94/98/9C) update counter immediately and latch done bits [11:8].
-            0x190 | 0x194 | 0x198 | 0x19C => {
-                let field = (off - ANA_RTC_SET_BASE) / 4;
-                self.write_analog16(ANA_RTC_COUNT_BASE + field * 4, v16);
+            // RTC time field writes (E: 0x1190..9C, BA: 0x1610..1C) update counter and latch done bits [11:8].
+            x if x == rtc + 0x10 || x == rtc + 0x14 || x == rtc + 0x18 || x == rtc + 0x1C => {
+                let field = (off - (rtc + 0x10)) / 4;
+                self.write_analog16(rtc + field * 4, v16);
                 self.rtc_int_sts |= 1 << (8 + field);
             }
-            // RTC alarm field writes (0x11A0/A4/A8/AC) latch done bits [15:12].
-            0x1A0 | 0x1A4 | 0x1A8 | 0x1AC => {
-                let field = (off - ANA_RTC_ALARM_BASE) / 4;
+            // RTC alarm field writes (E: 0x11A0..AC, BA: 0x1620..2C) latch done bits [15:12].
+            x if x == rtc + 0x20 || x == rtc + 0x24 || x == rtc + 0x28 || x == rtc + 0x2C => {
+                let field = (off - (rtc + 0x20)) / 4;
                 self.rtc_int_sts |= 1 << (12 + field);
             }
-            ANA_RTC_INT_CLR => self.rtc_int_sts &= !v16,
-            ANA_RTC_SPARE_SET => self.write_analog16(ANA_RTC_SPARE, v16),
-            ANA_EIC_DMSK | ANA_EIC_IEV | ANA_EIC_IE => self.update_eic(),
-            ANA_EIC_IC => {
+            x if x == rtc + 0x38 => self.rtc_int_sts &= !v16,
+            x if x == rtc + 0x54 => self.write_analog16(rtc + 0x50, v16),
+            x if x == eic + 0x04 || x == eic + 0x14 || x == eic + 0x18 => self.update_eic(),
+            x if x == eic + 0x24 => {
                 self.eic_latched &= !v16;
                 self.update_eic();
             }
-            ANA_EIC_TRIG => {
+            x if x == eic + 0x28 => {
                 self.eic_armed |= v16;
                 self.update_eic();
             }
-            ANA_EIC_TIME_BASE..ANA_EIC_TIME_END => self.update_eic(),
+            x if (eic + 0x40..eic + 0x80).contains(&x) => self.update_eic(),
             ANA_BLOCK_RESET => {
                 if (v16 & ANA_BLOCK_RESET_EIC) != 0 {
                     self.reset_eic();
                 }
             }
-            ANA_ADC_CTRL => {
+            x if x == self.adc_base() => {
                 if (v16 & 0x0003) == 0x0003 {
                     self.adc_done = 1;
                 }
             }
-            ANA_ADC_CLR => self.adc_done &= !v16,
+            x if x == self.adc_base() + 0x54 => self.adc_done &= !v16,
             _ => {}
         }
     }
@@ -391,5 +520,43 @@ impl Adi {
         if off + 4 <= self.analog.len() {
             self.analog[off..off + 4].copy_from_slice(&val.to_le_bytes());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fifo_status_0x20_is_gated_to_sc6531ba() {
+        let mut adi = Adi::new();
+        assert_eq!(adi.chip, ChipVariant::Sc6531e);
+        assert_eq!(adi.read32(0x04), 1 << 21);
+        assert_eq!(adi.read32(0x20), 0);
+
+        adi.set_chip(ChipVariant::Sc6531ba);
+        assert_eq!(adi.read32(0x04), 1 << 21);
+        assert_eq!(adi.read32(0x20), 1 << 8);
+    }
+
+    #[test]
+    fn sc6531ba_control_registers_shift_by_0x10() {
+        let mut adi = Adi::new();
+        adi.set_chip(ChipVariant::Sc6531ba);
+
+        // Write analog offset 0x400 (SC1161 chip ID) through 0x18, read via 0x1C.
+        adi.write32(0x18, 0x400);
+        let rd = adi.read32(0x1C);
+        assert_eq!(rd & (1 << 31), 0);
+        assert_eq!((rd >> 16) & 0x0FFF, 0x400);
+        assert_eq!(rd & 0xFFFF, 0xA000);
+        assert_eq!(rd, (0x400 << 16) | 0xA000);
+
+        // SC6531E keeps 0x18/0x1C inert.
+        let mut e = Adi::new();
+        e.write32(0x18, 0x400);
+        assert_eq!(e.read32(0x1C), 0);
+        assert_eq!(e.read32(0x08), 0);
+        assert_eq!(e.read32(0x0C), 0);
     }
 }

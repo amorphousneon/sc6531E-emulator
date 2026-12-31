@@ -36,11 +36,7 @@ pub fn execute(cpu: &mut Cpu, bus: &mut impl Bus, instr_pc: u32, instr: u32) -> 
         }
         0b100 => exec_block_data_transfer(cpu, bus, instr_pc, instr),
         0b101 => exec_branch(cpu, instr_pc, instr),
-        0b110 => {
-            // LDC / STC — no external coprocessors present.
-            cpu.raise_exception(Exception::Undefined, instr_pc);
-            (3, true)
-        }
+        0b110 => crate::cpu::vfp::exec_group_110(cpu, bus, instr_pc, instr),
         _ => exec_group_111(cpu, instr_pc, instr),
     }
 }
@@ -901,12 +897,14 @@ fn exec_group_111(cpu: &mut Cpu, instr_pc: u32, instr: u32) -> (u32, bool) {
         return (3, true);
     }
     if (instr & (1 << 4)) == 0 {
-        // CDP — unsupported.
-        cpu.raise_exception(Exception::Undefined, instr_pc);
-        return (3, true);
+        // CDP — VFPv2 data processing (CP10/CP11).
+        return crate::cpu::vfp::exec_cdp(cpu, instr_pc, instr);
     }
     // MRC / MCR
     let cp_num = (instr >> 8) & 0xF;
+    if cp_num == 10 || cp_num == 11 {
+        return crate::cpu::vfp::exec_mcr_mrc(cpu, instr_pc, instr);
+    }
     if cp_num != 15 {
         cpu.raise_exception(Exception::Undefined, instr_pc);
         return (3, true);

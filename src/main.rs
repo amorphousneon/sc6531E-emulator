@@ -1,5 +1,5 @@
 use sc6531e_emu::bus::{AccessType, Bus, Sc6531eBus, mem_map};
-use sc6531e_emu::config::{BootMode, Profile, ProfileStore, profiles_path};
+use sc6531e_emu::config::{BootMode, ChipVariant, KeymapProfile, Profile, ProfileStore, profiles_path};
 use sc6531e_emu::cpu::Cpu;
 use sc6531e_emu::ui::{CliBoot, GuiStartup};
 use std::collections::HashMap;
@@ -9,7 +9,9 @@ use std::{env, fs, process};
 struct CliArgs {
     bin: Option<PathBuf>,
     load_addr: u32,
+    load_addr_explicit: bool,
     entry: u32,
+    entry_explicit: bool,
     flash: Option<PathBuf>,
     sd: Option<PathBuf>,
     headless: bool,
@@ -18,6 +20,8 @@ struct CliArgs {
     stop_pc: Option<u32>,
     dump_fb: Option<PathBuf>,
     verbose: bool,
+    chip: Option<ChipVariant>,
+    keymap: Option<String>,
 }
 
 fn parse_hex_u32(s: &str) -> Result<u32, String> {
@@ -29,6 +33,7 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut args = env::args().skip(1);
     let mut bin: Option<PathBuf> = None;
     let mut load_addr: u32 = mem_map::PSRAM_ALIAS_BASE;
+    let mut load_addr_explicit = false;
     let mut entry: Option<u32> = None;
     let mut flash: Option<PathBuf> = None;
     let mut sd: Option<PathBuf> = None;
@@ -38,6 +43,8 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut stop_pc: Option<u32> = None;
     let mut dump_fb: Option<PathBuf> = None;
     let mut verbose = false;
+    let mut chip: Option<ChipVariant> = None;
+    let mut keymap: Option<String> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -48,6 +55,7 @@ fn parse_args() -> Result<CliArgs, String> {
             }
             "--load-addr" => {
                 load_addr = parse_hex_u32(&args.next().ok_or("missing hex after --load-addr")?)?;
+                load_addr_explicit = true;
             }
             "--entry" => {
                 entry = Some(parse_hex_u32(
@@ -63,6 +71,18 @@ fn parse_args() -> Result<CliArgs, String> {
                 sd = Some(PathBuf::from(
                     args.next().ok_or("missing path after --sd")?,
                 ));
+            }
+            "--chip" => {
+                let c = args.next().ok_or("missing chip after --chip")?;
+                chip = Some(match c.to_ascii_lowercase().as_str() {
+                    "e" | "6531e" | "sc6531e" => ChipVariant::Sc6531e,
+                    "ba" | "da" | "6531ba" | "6531da" | "sc6531ba" | "sc6531da" => ChipVariant::Sc6531ba,
+                    _ => return Err(format!("unknown --chip value '{c}' (expected e|ba|da)")),
+                });
+            }
+            "--keymap" => {
+                let k = args.next().ok_or("missing preset or path after --keymap")?;
+                keymap = Some(k);
             }
             "--headless" => headless = true,
             "--recon" => {
@@ -92,7 +112,8 @@ fn parse_args() -> Result<CliArgs, String> {
                      \n\
                      Desktop GUI (no --bin/--flash): loads ~/.config/sc6531e-emu/profiles.toml\n\
                      CLI overrides: [--bin <path>] [--load-addr 0x14000000] [--entry <hex>]\n\
-                     \x20              [--flash <path>] [--sd <path>]\n\
+                     \x20              [--flash <path>] [--sd <path>] [--chip e|ba|da]\n\
+                     \x20              [--keymap <sc6531e|ipro|mixx|path>]\n\
                      Headless:      --headless|--recon [--bin <path>|--flash <path>] --steps <N>\n\
                      \x20              [--stop-pc <hex>] [--dump-fb <out.ppm>] [--verbose]"
                 );
@@ -108,11 +129,17 @@ fn parse_args() -> Result<CliArgs, String> {
             "--headless/--recon requires --bin <path> or --flash <path> (try --help)".to_string(),
         );
     }
+    if let Some(spec) = keymap.as_deref() {
+        KeymapProfile::resolve_spec(spec, chip.unwrap_or(ChipVariant::Sc6531e))?;
+    }
+    let entry_explicit = entry.is_some();
     let default_entry = if bin.is_some() { load_addr } else { mem_map::NOR_BASE };
     Ok(CliArgs {
         bin,
         load_addr,
+        load_addr_explicit,
         entry: entry.unwrap_or(default_entry),
+        entry_explicit,
         flash,
         sd,
         headless,
@@ -121,6 +148,8 @@ fn parse_args() -> Result<CliArgs, String> {
         stop_pc,
         dump_fb,
         verbose,
+        chip,
+        keymap,
     })
 }
 
@@ -137,6 +166,19 @@ fn apply_sd_override(profile: &mut Profile, sd: Option<&PathBuf>) {
         *slot = sd.clone();
     } else {
         profile.extra_bins.push(("sd".to_string(), sd.clone()));
+    }
+}
+
+fn default_profile_load_addr(profile: &Profile) -> u32 {
+    match profile.mode {
+        BootMode::Stage1BareMetal => {
+            if profile.sdboot1.is_some() {
+                mem_map::NOR_FDL1_BASE
+            } else {
+                mem_map::PSRAM_ALIAS_BASE
+            }
+        }
+        BootMode::Stage2Mocor => mem_map::NOR_BASE,
     }
 }
 
@@ -177,23 +219,42 @@ fn build_gui_startup(args: &CliArgs) -> GuiStartup {
         {
             profile.show_body = saved.show_body;
         }
+        profile.chip = args.chip.unwrap_or(ChipVariant::Sc6531e);
+        if args.keymap.is_some() {
+            profile.keymap = args.keymap.clone();
+        }
         apply_sd_override(&mut profile, args.sd.as_ref());
         Some(CliBoot {
             profile,
             load_addr: args.load_addr,
             entry: Some(args.entry),
         })
-    } else if let (Some(sd), Some(saved)) = (&args.sd, store.active_profile().cloned()) {
-        // `--sd` without `--bin`/`--flash`: override the active profile's SD image.
+    } else if (args.sd.is_some() || args.chip.is_some() || args.keymap.is_some())
+        && let Some(saved) = store.active_profile().cloned()
+    {
+        // `--sd`/`--chip`/`--keymap` without `--bin`/`--flash`: keep the active
+        // profile's default load/entry address unless explicitly overridden.
         let mut profile = saved;
-        apply_sd_override(&mut profile, Some(sd));
-        let entry = match profile.mode {
-            BootMode::Stage1BareMetal => args.load_addr,
-            BootMode::Stage2Mocor => mem_map::NOR_BASE,
+        if let Some(c) = args.chip {
+            profile.chip = c;
+        }
+        if args.keymap.is_some() {
+            profile.keymap = args.keymap.clone();
+        }
+        apply_sd_override(&mut profile, args.sd.as_ref());
+        let load_addr = if args.load_addr_explicit {
+            args.load_addr
+        } else {
+            default_profile_load_addr(&profile)
+        };
+        let entry = if args.entry_explicit {
+            args.entry
+        } else {
+            load_addr
         };
         Some(CliBoot {
             profile,
-            load_addr: args.load_addr,
+            load_addr,
             entry: Some(entry),
         })
     } else {
@@ -227,6 +288,15 @@ fn main() {
     }
 
     let mut bus = Sc6531eBus::new();
+    let chip = args.chip.unwrap_or(ChipVariant::Sc6531e);
+    bus.set_chip(chip);
+    if let Some(spec) = args.keymap.as_deref() {
+        let km = KeymapProfile::resolve_spec(spec, chip).unwrap_or_else(|e| {
+            eprintln!("error: {e}");
+            process::exit(1);
+        });
+        bus.set_keymap(km);
+    }
 
     if let Some(flash_path) = &args.flash {
         let data = fs::read(flash_path).unwrap_or_else(|e| {
@@ -372,11 +442,11 @@ fn main() {
                 println!("  {op} p15, {op1}, rX, c{crn}, c{crm}, {op2}  last_val=0x{val:08X} (x{cnt})");
             }
             println!("=== Unhandled MMIO ({} unique) ===", bus.unhandled_log.len());
-            for line in bus.unhandled_log.iter().take(40) {
+            for line in bus.unhandled_log.iter().take(200) {
                 println!("  {line}");
             }
-            if bus.unhandled_log.len() > 40 {
-                println!("  ... ({} more omitted)", bus.unhandled_log.len() - 40);
+            if bus.unhandled_log.len() > 200 {
+                println!("  ... ({} more omitted)", bus.unhandled_log.len() - 200);
             }
             println!("=== Exception vector hits ({} unique) ===", exc_hits.len());
             for ((vec, lr), cnt) in &exc_hits {

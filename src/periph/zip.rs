@@ -168,11 +168,33 @@ impl ZipDec {
     }
 }
 
+/// Maximum output allocation allowed for a single hardware ZIP decode (16 MiB).
+pub const MAX_ZIP_OUT: usize = 16 * 1024 * 1024;
+
 /// Decompress a Spreadtrum SC6531E hardware-ZIP `0x5A` LZMA stream
 /// (13-byte header + range-coded stream without `match_byte` literal tree).
 pub fn sprd_lzma_decompress(chunk: &[u8], expected_size: usize) -> Vec<u8> {
-    if chunk.len() < 18 {
-        return Vec::new();
+    sprd_lzma_decompress_checked(chunk, expected_size).0
+}
+
+/// Read the declared uncompressed size from a 13-byte Spreadtrum `0x5A` LZMA header.
+#[inline]
+pub fn sprd_lzma_header_size(chunk: &[u8]) -> Option<usize> {
+    if chunk.len() < 13 || chunk[0] != 0x5A {
+        return None;
+    }
+    let sz = u64::from_le_bytes([
+        chunk[5], chunk[6], chunk[7], chunk[8], chunk[9], chunk[10], chunk[11], chunk[12],
+    ]);
+    usize::try_from(sz).ok()
+}
+
+/// Decompress a Spreadtrum `0x5A` LZMA stream, returning `(output, ok)`.
+/// `ok` is `false` if the input header is too short, `expected_size` exceeds
+/// [`MAX_ZIP_OUT`], or the range decoder reads significantly past EOF.
+pub fn sprd_lzma_decompress_checked(chunk: &[u8], expected_size: usize) -> (Vec<u8>, bool) {
+    if chunk.len() < 18 || expected_size > MAX_ZIP_OUT {
+        return (Vec::new(), false);
     }
     let data = &chunk[13..];
     let mut code = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
@@ -181,13 +203,22 @@ pub fn sprd_lzma_decompress(chunk: &[u8], expected_size: usize) -> Vec<u8> {
     let mut probs = [1024u16; 1500];
     let mut state = 0usize;
     let (mut rep0, mut rep1, mut rep2, mut rep3) = (0usize, 0usize, 0usize, 0usize);
-    let mut out = Vec::with_capacity(expected_size);
+    let mut overread = false;
+    let mut out = Vec::with_capacity(expected_size.min(chunk.len().saturating_mul(8).max(64)));
 
     #[inline]
-    fn norm(rng: &mut u32, code: &mut u32, data: &[u8], pos: &mut usize) {
+    fn norm(rng: &mut u32, code: &mut u32, data: &[u8], pos: &mut usize, overread: &mut bool) {
         if *rng < 0x0100_0000 {
             *rng <<= 8;
-            let b = data.get(*pos).copied().unwrap_or(0) as u32;
+            let b = match data.get(*pos) {
+                Some(&v) => v as u32,
+                None => {
+                    if *pos >= data.len().saturating_add(4) {
+                        *overread = true;
+                    }
+                    0
+                }
+            };
             *code = (*code << 8) | b;
             *pos += 1;
         }
@@ -200,6 +231,7 @@ pub fn sprd_lzma_decompress(chunk: &[u8], expected_size: usize) -> Vec<u8> {
         code: &mut u32,
         data: &[u8],
         pos: &mut usize,
+        overread: &mut bool,
         idx: usize,
     ) -> u32 {
         let p = probs[idx] as u32;
@@ -214,7 +246,7 @@ pub fn sprd_lzma_decompress(chunk: &[u8], expected_size: usize) -> Vec<u8> {
             probs[idx] = (p - (p >> 5)) as u16;
             1
         };
-        norm(rng, code, data, pos);
+        norm(rng, code, data, pos, overread);
         b
     }
 
@@ -225,12 +257,13 @@ pub fn sprd_lzma_decompress(chunk: &[u8], expected_size: usize) -> Vec<u8> {
         code: &mut u32,
         data: &[u8],
         pos: &mut usize,
+        overread: &mut bool,
         base: usize,
         n: u32,
     ) -> usize {
         let mut m = 1usize;
         for _ in 0..n {
-            m = (m << 1) | bit(probs, rng, code, data, pos, base + m) as usize;
+            m = (m << 1) | bit(probs, rng, code, data, pos, overread, base + m) as usize;
         }
         m - (1 << n)
     }
@@ -242,13 +275,14 @@ pub fn sprd_lzma_decompress(chunk: &[u8], expected_size: usize) -> Vec<u8> {
         code: &mut u32,
         data: &[u8],
         pos: &mut usize,
+        overread: &mut bool,
         base: usize,
         n: u32,
     ) -> usize {
         let mut m = 1usize;
         let mut s = 0usize;
         for i in 0..n {
-            let b = bit(probs, rng, code, data, pos, base + m) as usize;
+            let b = bit(probs, rng, code, data, pos, overread, base + m) as usize;
             m = (m << 1) | b;
             s |= b << i;
         }
@@ -256,7 +290,14 @@ pub fn sprd_lzma_decompress(chunk: &[u8], expected_size: usize) -> Vec<u8> {
     }
 
     #[inline]
-    fn direct_bits(rng: &mut u32, code: &mut u32, data: &[u8], pos: &mut usize, n: u32) -> usize {
+    fn direct_bits(
+        rng: &mut u32,
+        code: &mut u32,
+        data: &[u8],
+        pos: &mut usize,
+        overread: &mut bool,
+        n: u32,
+    ) -> usize {
         let mut res = 0usize;
         for _ in 0..n {
             *rng >>= 1;
@@ -265,7 +306,7 @@ pub fn sprd_lzma_decompress(chunk: &[u8], expected_size: usize) -> Vec<u8> {
                 *code = code.wrapping_sub(*rng);
                 res |= 1;
             }
-            norm(rng, code, data, pos);
+            norm(rng, code, data, pos, overread);
         }
         res
     }
@@ -277,25 +318,41 @@ pub fn sprd_lzma_decompress(chunk: &[u8], expected_size: usize) -> Vec<u8> {
         code: &mut u32,
         data: &[u8],
         pos: &mut usize,
+        overread: &mut bool,
         base: usize,
         ps: usize,
     ) -> usize {
-        if bit(probs, rng, code, data, pos, base) == 0 {
-            bittree(probs, rng, code, data, pos, base + 2 + ps * 8, 3)
-        } else if bit(probs, rng, code, data, pos, base + 1) == 0 {
-            8 + bittree(probs, rng, code, data, pos, base + 34 + ps * 8, 3)
+        if bit(probs, rng, code, data, pos, overread, base) == 0 {
+            bittree(probs, rng, code, data, pos, overread, base + 2 + ps * 8, 3)
+        } else if bit(probs, rng, code, data, pos, overread, base + 1) == 0 {
+            8 + bittree(probs, rng, code, data, pos, overread, base + 34 + ps * 8, 3)
         } else {
-            16 + bittree(probs, rng, code, data, pos, base + 66, 8)
+            16 + bittree(probs, rng, code, data, pos, overread, base + 66, 8)
         }
     }
 
     while out.len() < expected_size {
+        if overread {
+            break;
+        }
         let ps = out.len() & 3;
-        if bit(&mut probs, &mut rng, &mut code, data, &mut pos, state * 4 + ps) == 0 {
+        if bit(&mut probs, &mut rng, &mut code, data, &mut pos, &mut overread, state * 4 + ps) == 0
+        {
             let mut sym = 1usize;
             while sym < 0x100 {
-                let b = bit(&mut probs, &mut rng, &mut code, data, &mut pos, 144 + sym) as usize;
+                let b = bit(
+                    &mut probs,
+                    &mut rng,
+                    &mut code,
+                    data,
+                    &mut pos,
+                    &mut overread,
+                    144 + sym,
+                ) as usize;
                 sym = (sym << 1) | b;
+            }
+            if overread {
+                break;
             }
             out.push((sym - 0x100) as u8);
             state = if state < 4 {
@@ -307,62 +364,109 @@ pub fn sprd_lzma_decompress(chunk: &[u8], expected_size: usize) -> Vec<u8> {
             };
         } else {
             let (length, next_state) =
-                if bit(&mut probs, &mut rng, &mut code, data, &mut pos, 48 + state) == 1 {
-                    if bit(&mut probs, &mut rng, &mut code, data, &mut pos, 60 + state) == 0 {
+                if bit(&mut probs, &mut rng, &mut code, data, &mut pos, &mut overread, 48 + state)
+                    == 1
+                {
+                    if bit(
+                        &mut probs,
+                        &mut rng,
+                        &mut code,
+                        data,
+                        &mut pos,
+                        &mut overread,
+                        60 + state,
+                    ) == 0
+                    {
                         if bit(
                             &mut probs,
                             &mut rng,
                             &mut code,
                             data,
                             &mut pos,
+                            &mut overread,
                             96 + state * 4 + ps,
                         ) == 0
                         {
+                            if overread {
+                                break;
+                            }
                             state = if state < 7 { 9 } else { 11 };
                             let src_idx = out.len().saturating_sub(rep0 + 1);
                             let b = out.get(src_idx).copied().unwrap_or(0);
                             out.push(b);
                             continue;
                         }
-                        let len =
-                            2 + decode_len(&mut probs, &mut rng, &mut code, data, &mut pos, 722, ps);
+                        let len = 2 + decode_len(
+                            &mut probs,
+                            &mut rng,
+                            &mut code,
+                            data,
+                            &mut pos,
+                            &mut overread,
+                            722,
+                            ps,
+                        );
                         (len, if state < 7 { 8 } else { 11 })
                     } else {
-                        let dist =
-                            if bit(&mut probs, &mut rng, &mut code, data, &mut pos, 72 + state) == 0
+                        let dist = if bit(
+                            &mut probs,
+                            &mut rng,
+                            &mut code,
+                            data,
+                            &mut pos,
+                            &mut overread,
+                            72 + state,
+                        ) == 0
+                        {
+                            rep1
+                        } else {
+                            let d = if bit(
+                                &mut probs,
+                                &mut rng,
+                                &mut code,
+                                data,
+                                &mut pos,
+                                &mut overread,
+                                84 + state,
+                            ) == 0
                             {
-                                rep1
+                                rep2
                             } else {
-                                let d = if bit(
-                                    &mut probs,
-                                    &mut rng,
-                                    &mut code,
-                                    data,
-                                    &mut pos,
-                                    84 + state,
-                                ) == 0
-                                {
-                                    rep2
-                                } else {
-                                    let d3 = rep3;
-                                    rep3 = rep2;
-                                    d3
-                                };
-                                rep2 = rep1;
-                                d
+                                let d3 = rep3;
+                                rep3 = rep2;
+                                d3
                             };
+                            rep2 = rep1;
+                            d
+                        };
                         rep1 = rep0;
                         rep0 = dist;
-                        let len =
-                            2 + decode_len(&mut probs, &mut rng, &mut code, data, &mut pos, 722, ps);
+                        let len = 2 + decode_len(
+                            &mut probs,
+                            &mut rng,
+                            &mut code,
+                            data,
+                            &mut pos,
+                            &mut overread,
+                            722,
+                            ps,
+                        );
                         (len, if state < 7 { 8 } else { 11 })
                     }
                 } else {
                     rep3 = rep2;
                     rep2 = rep1;
                     rep1 = rep0;
-                    let len =
-                        2 + decode_len(&mut probs, &mut rng, &mut code, data, &mut pos, 400, ps);
+                    let len = 2 + decode_len(
+                        &mut probs,
+                        &mut rng,
+                        &mut code,
+                        data,
+                        &mut pos,
+                        &mut overread,
+                        400,
+                        ps,
+                    );
                     let ns = if state < 7 { 7 } else { 10 };
                     let pslot = bittree(
                         &mut probs,
@@ -370,6 +474,7 @@ pub fn sprd_lzma_decompress(chunk: &[u8], expected_size: usize) -> Vec<u8> {
                         &mut code,
                         data,
                         &mut pos,
+                        &mut overread,
                         1044 + (len - 2).min(3) * 64,
                         6,
                     );
@@ -383,17 +488,26 @@ pub fn sprd_lzma_decompress(chunk: &[u8], expected_size: usize) -> Vec<u8> {
                                 &mut code,
                                 data,
                                 &mut pos,
+                                &mut overread,
                                 1300 + d - pslot,
                                 nd,
                             );
                         } else {
-                            d += direct_bits(&mut rng, &mut code, data, &mut pos, nd - 4) << 4;
+                            d += direct_bits(
+                                &mut rng,
+                                &mut code,
+                                data,
+                                &mut pos,
+                                &mut overread,
+                                nd - 4,
+                            ) << 4;
                             d += bittree_rev(
                                 &mut probs,
                                 &mut rng,
                                 &mut code,
                                 data,
                                 &mut pos,
+                                &mut overread,
                                 1428,
                                 4,
                             );
@@ -409,6 +523,9 @@ pub fn sprd_lzma_decompress(chunk: &[u8], expected_size: usize) -> Vec<u8> {
                     (len, ns)
                 };
 
+            if overread {
+                break;
+            }
             state = next_state;
             for _ in 0..length {
                 if out.len() >= expected_size {
@@ -420,5 +537,6 @@ pub fn sprd_lzma_decompress(chunk: &[u8], expected_size: usize) -> Vec<u8> {
             }
         }
     }
-    out
+    let ok = !overread && out.len() == expected_size;
+    (out, ok)
 }

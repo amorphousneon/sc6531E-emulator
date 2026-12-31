@@ -590,3 +590,18 @@ Disassembling `0x0827_32A0..0x0827_3354`, `0x0807_522E`/`0x0807_5254`, and the S
   - **Stage 2 (`patched4mbNOUSE.bin` + `sd-musiced.img`):** full init & R/W mount (`CMD0/2/3/6/7/8/9/12/13/16/17/18/24/25/55/ACMD41`, `unhandled_mmio = 0`, `sdio_xfers = 792`), created standard MOCOR dirs on `E:` while keeping `Music/` intact, and opened Rockbox Audio Player (**`1/11 — Mannequin Love-Justice.mp3`, `03:27`**) and **`My music (1/11)`** with all tracks listed.
   - **Regression tests (`tests/sc6531e_bus.rs`):** added `sdio0_stage2_irq_r1b_sdma_advance_4k_and_streaming_file` and `zipdec_windowed_short_chunk_respects_5a_header_size`.
   - **Gates:** **`cargo test --offline` `144/144`** (`62` lib, `16` `armv5te`, `65` `sc6531e_bus`, `1` `single_step`), `cargo build --offline --release` (`0` warnings), and Stage 1 `sdboot1.bin` + `fpdoom_sd.img` (20M steps, `PC = 0x1400_436C`, `unhandled_mmio = 0`, `4,127 / 20,480` px).
+
+### 54. Windows MinGW Cross-Build, Native File Pickers & Pure-Rust FAT32 SD Backend
+- **MinGW cross-compilation:** Cross-compiled `sc6531e-emu.exe` for `x86_64-pc-windows-gnu` with `x86_64-w64-mingw32-gcc` (GCC 16.2.0) offline. Output is a standalone `PE32+ x86-64` executable importing only standard Windows system DLLs and UCRT (`api-ms-win-crt-*`), with zero extra MinGW runtime DLLs required.
+- **Windows native file pickers (`src/ui/dialogs.rs`):**
+  - Preserved `kdialog`/`zenity` paths unchanged under `#[cfg(not(target_os = "windows"))]`.
+  - Added `#[cfg(target_os = "windows")]` `System.Windows.Forms` pickers (`OpenFileDialog`, `SaveFileDialog`, `FolderBrowserDialog`) run via `powershell.exe -NoProfile -NonInteractive -STA` with `CREATE_NO_WINDOW` (`0x0800_0000`), UTF-8 output, env-var parameter passing (avoiding quoting/injection bugs), `\0`-delimited multi-select, and exit code `1` cancel parity.
+  - Updated `dialog_start()` to fall back to `USERPROFILE` when `HOME` is unset.
+- **Pure-Rust MBR + FAT32 SD Image Editor backend (`src/ui/fat32.rs`, `src/ui/sd_editor.rs`, `src/ui/mod.rs`):**
+  - Added a zero-dependency, pure-Rust FAT32 reader/writer used natively on Windows (Linux continues using `dosfstools`/`mtools` unchanged).
+  - `package_fat32_native()` builds an MBR disk image (partition 1 at LBA `2048`), FAT32 boot sector + backup (sector `6`), FSInfo + backup (sector `7`), dual FATs, `.`/`..` directory entries, unique 8.3 SFNs + UTF-16LE VFAT LFNs, and streams file payloads directly to disk.
+  - `extract_fat32_native()` extracts MBR-partitioned or superfloppy FAT32 images read-only with cluster-chain cycle detection, LFN checksum validation, unsafe path-separator rejection, and streaming file writes.
+  - Updated `default_save_path()` to use `%LOCALAPPDATA%\sc6531e-emu\sd.img` on Windows.
+- **Verification:**
+  - **Linux tests:** **`cargo test --offline` `145/145`** (`63` lib including new `ui::fat32::tests::native_fat32_roundtrip_with_lfn_and_subdirs`, `16` `armv5te`, `65` `sc6531e_bus`, `1` `single_step`), **`0` warnings**.
+  - **Windows build:** `cargo build --offline --release --target x86_64-pc-windows-gnu` succeeded (`target/x86_64-pc-windows-gnu/release/sc6531e-emu.exe`, `6.9M`, `PE32+ x86-64`). Only harmless `dead_code`/unused-import warnings appear on Linux-only `mtools` helpers in `sd_editor.rs` when targeting Windows.

@@ -8,7 +8,7 @@ ARM926EJ-S · ARMv5TE + Thumb-1 + VFPv2 · MOCOR / ThreadX · `eframe` / `egui` 
 
 [![Rust](https://img.shields.io/badge/Rust-2024_edition-DEA584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Dependencies](https://img.shields.io/badge/deps-eframe_%7C_egui_%7C_serde_%7C_serde__json_%7C_toml-4B8BBE?style=flat-square)](Cargo.toml)
-[![Tests](https://img.shields.io/badge/tests-144_passing-2EA44F?style=flat-square)](#testing)
+[![Tests](https://img.shields.io/badge/tests-145_passing-2EA44F?style=flat-square)](#testing)
 [![Build](https://img.shields.io/badge/build-offline-555555?style=flat-square)]()
 [![License](https://img.shields.io/badge/license-AGPL--3.0-blue?style=flat-square)](LICENSE)
 
@@ -29,9 +29,9 @@ ARM926EJ-S · ARMv5TE + Thumb-1 + VFPv2 · MOCOR / ThreadX · `eframe` / `egui` 
   - **iPro (`SC6531BA`):** cold-boots through shifted ADI/PMIC/RTC/ADC/EIC maps, `0x1000_0000` DSP SHM, `OSD1..OSD3` compositing, and real **hardware JPEG decoding** into the live wallpapered home screen with working keypad navigation.
   - **MIXX (`SC6531BA`, 16 MiB dump):** boots through **pure-Rust VFPv2** (`s0..s31`, lazy `FPEXC.EN` trapping) and **dynamic `240×320`/`320×240` QVGA** LCDC geometry to the boot logo and password prompt.
 - **Decoupled keymaps & matrix editor:** independent from `--chip`, with built-in presets (`sc6531e`, `ipro`, `mixx`), custom `.toml`/`.json` profiles in `~/.config/sc6531e-emu/keymaps/`, live hot-swap without resetting the VM, press-a-key capture, conflict highlighting, and unsaved-changes confirmation.
-- **Profile-driven desktop app:** two-band header + subbar, persistent boot profiles (`~/.config/sc6531e-emu/profiles.toml`, atomic saves with automatic `.bak` backup on corrupt TOML), native `kdialog`/`zenity` pickers with timeout/space/byte safety, leading `~/` expansion, `sdboot1` `0x4000_4000` load/entry parity, and CLI overrides.
+- **Profile-driven desktop app (Linux & Windows):** two-band header + subbar, persistent boot profiles (`~/.config/sc6531e-emu/profiles.toml`, atomic saves with automatic `.bak` backup on corrupt TOML), native file pickers (`kdialog`/`zenity` on Linux; hidden-window `System.Windows.Forms` via PowerShell on Windows), leading `~/` expansion, `sdboot1` `0x4000_4000` load/entry parity, and CLI overrides.
 - **Toggleable `itel it2163` virtual handset:** procedural rounded matte-graphite shell with clickable softkeys, Call/End, D-pad/OK, and 3×4 keypad — or bring your own PNG shell overlay from `~/.config/sc6531e-emu/assets/`.
-- **Interactive FAT32 SD Image Editor:** OpenIV-style virtual browser/editor for SD card images — create or open an image (protects out-of-range `< 32 MB` / `> 2048 MB` images from accidental resize), browse folders, add/rename/delete entries, drag & drop files recursively with case-insensitive collision checks, cancel+join background tasks cleanly on close, and package atomically with `mtools` `--` safety.
+- **Interactive FAT32 SD Image Editor (Linux & Windows):** OpenIV-style virtual browser/editor for SD card images — create or open an image (protects out-of-range `< 32 MB` / `> 2048 MB` images from accidental resize), browse folders, add/rename/delete entries, drag & drop files recursively with case-insensitive collision checks, cancel+join background tasks cleanly on close, and package atomically (`dosfstools`/`mtools` with `--` safety on Linux; zero-dep pure-Rust MBR + FAT32 backend in `src/ui/fat32.rs` on Windows).
 - **Hardened background emulation worker:** CPU + bus run on a dedicated thread with `catch_unwind` panic surfacing, `on_exit`/`Drop` shutdown & `join()`, generation-gated reboot commits, unified keyboard/virtual input filters, and clean pause-aware realtime `SYST`.
 - **100% native Rust:** custom ARM926EJ-S + VFPv2 interpreter, decoded block cache, LZMA, and baseline JPEG decoder with **no Unicorn, no QEMU, no Python bindings**.
 
@@ -112,15 +112,16 @@ flowchart LR
 **Requirements**
 
 - Rust with the **2024 edition** (Rust 1.85+)
-- A desktop session for the `eframe`/`egui` GUI (Linux)
-- Optional: `kdialog` or `zenity` for native **Browse…** file pickers (manual path entry always works too)
-- Optional: `dosfstools` + `mtools` (`mkfs.vfat`/`mkfs.fat` or `mformat`, `mmd`, `mcopy`) for the SD Image Editor
+- A desktop session for the `eframe`/`egui` GUI (Linux or Windows)
+- Optional on Linux: `kdialog` or `zenity` for native **Browse…** file pickers (manual path entry always works too); on Windows, PowerShell `System.Windows.Forms` dialogs work out of the box
+- Optional on Linux: `dosfstools` + `mtools` (`mkfs.vfat`/`mkfs.fat` or `mformat`, `mmd`, `mcopy`) for the SD Image Editor; on Windows, the built-in pure-Rust MBR + FAT32 backend needs no external tools
+- Optional for cross-building Windows `.exe` from Linux: `x86_64-w64-mingw32-gcc` and `rustup target add x86_64-pc-windows-gnu`
 - Your own firmware dumps / payloads and, optionally, game files
 
 **Build and test (offline):**
 
 ```bash
-# Run the full test suite — 142 unit & integration tests
+# Run the full test suite — 145 unit & integration tests
 cargo test --offline
 
 # Build the optimized release binary ([profile.release]: opt-level 3, thin LTO, 1 codegen unit)
@@ -128,6 +129,9 @@ cargo build --offline --release
 
 # Faster optimized dev iteration ([profile.fast]: inherits release, lto = false, 16 codegen units)
 cargo build --offline --profile fast
+
+# Cross-compile standalone Windows .exe from Linux (MinGW)
+cargo build --offline --release --target x86_64-pc-windows-gnu
 
 # Optional local-only speedup: tune for the host CPU (not portable)
 RUSTFLAGS="-C target-cpu=native" cargo build --offline --release
@@ -273,17 +277,17 @@ With **Body: ON**, the procedural matte-graphite it2163 shell — layered gunmet
 
 ## SD Image Editor (FAT32)
 
-Open the editor from the toolbar **SD Image…** button or **Edit Profiles & Paths → SD Image Editor…**. It provides an OpenIV-style virtual browse/edit workflow on top of `dosfstools`/`mtools` without adding any Rust dependencies:
+Open the editor from the toolbar **SD Image…** button or **Edit Profiles & Paths → SD Image Editor…**. It provides an OpenIV-style virtual browse/edit workflow with zero extra Rust dependencies (`dosfstools`/`mtools` on Linux; pure-Rust MBR + FAT32 backend in `src/ui/fat32.rs` on Windows):
 
 - **New Image:** pick a 32 / 64 / 128 MB preset chip or enter a custom 32–2048 MB size and start with an empty staged tree.
-- **Open Existing .img…:** pick an MBR-partitioned or superfloppy FAT32 image with `kdialog`/`zenity`. The first 512 bytes are inspected to tell an MBR partition table apart from a raw FAT boot sector; MBR images use the partition's starting LBA (`mcopy -s -i image@@offset`), while superfloppy images use `-i image`. Extraction is **read-only** into a temporary staging folder, then listed with folder navigation. The source image is not modified.
+- **Open Existing .img…:** pick an MBR-partitioned or superfloppy FAT32 image with the native picker (`kdialog`/`zenity` on Linux, `OpenFileDialog` on Windows). The first 512 bytes are inspected to tell an MBR partition table apart from a raw FAT boot sector; MBR images use the partition's starting LBA (`mcopy -s -i image@@offset` on Linux, or `fat32::extract_fat32_native` on Windows), while superfloppy images read from offset `0`. Extraction is **read-only** into a temporary staging folder, then listed with folder navigation. The source image is not modified.
 - **Browse & edit:** card-grouped bar with **Up** + clickable breadcrumb pills in a bounded horizontal strip (deep paths never widen the window), an explorer-style scrolling table (`Name`, `Type`, `Size`, `Origin`, `Actions` with alternating rows, hover highlight, folder/file icons, recursive size/subfolder counts, and `existing` vs `newly staged` badges), and **New Folder**, **Rename**, **Delete** actions. An empty folder or an active drag shows a dashed drop-zone callout, and status/task feedback appears in a tinted banner above the fixed footer (**Close**, **Package**, **Package & Attach to Profile (sd)**).
 - **Add content:** **Add Files…** / **Add Folder…** native pickers, or drag & drop files/folders from your file manager into the current folder (subdirectories preserved recursively; a subtle drop-zone highlight appears while hovering files).
-- **Choose Save Location:** editable output `.img` path + **Save As…** (`kdialog --getsavefilename` / `zenity --file-selection --save`), defaulting to `~/.local/share/sc6531e-emu/sd.img`.
-- **Package:** runs on a background thread and writes a fresh disk image: a 512-byte MBR at sector 0 with one primary W95 FAT32 LBA partition (type `0x0C`, start LBA `2048`), a FAT32 filesystem formatted only inside partition 1 (`mkfs.vfat`/`mkfs.fat`/`mformat`), and `mmd`/`mcopy -i <temp>@@1048576` populating that partition. The finished image is atomically renamed over the output path; the existing `.img` is never touched until you explicitly click Package.
+- **Choose Save Location:** editable output `.img` path + **Save As…**, defaulting to `~/.local/share/sc6531e-emu/sd.img` on Linux or `%LOCALAPPDATA%\sc6531e-emu\sd.img` on Windows.
+- **Package:** runs on a background thread and writes a fresh disk image: a 512-byte MBR at sector 0 with one primary W95 FAT32 LBA partition (type `0x0C`, start LBA `2048`), a FAT32 filesystem formatted only inside partition 1 (`mkfs.vfat`/`mkfs.fat`/`mformat` + `mmd`/`mcopy` on Linux, or streaming pure-Rust `fat32::package_fat32_native` on Windows), and atomic replacement over the output path. The existing `.img` is never touched until you explicitly click Package.
 - **Package & Attach to Profile (sd):** same as Package, and adds/updates the active profile's `extra_bins` entry with slot `sd` pointing at the saved `.img`.
 
-If `dosfstools` or `mtools` is missing, the editor reports the missing tools inline with install guidance. Opening an existing image outside `32..=2048 MB` clears the Save Location to prevent accidental resize/truncation; paths containing `@@` are rejected where reserved by `mtools`; `mkfs`/`mmd`/`mcopy` pass `--` before positional operands; and folder scans reject case-insensitive FAT32 collisions. Closing the window cancels and joins any active background extract/package task before removing its temporary staging directory.
+On Linux, if `dosfstools` or `mtools` is missing, the editor reports the missing tools inline with install guidance; paths containing `@@` are rejected where reserved by `mtools`, and `mkfs`/`mmd`/`mcopy` pass `--` before positional operands. On both platforms, opening an existing image outside `32..=2048 MB` clears the Save Location to prevent accidental resize/truncation, folder scans reject case-insensitive FAT32 collisions, and closing the window cancels and joins any active background extract/package task before removing its temporary staging directory.
 
 ## Testing
 
@@ -294,7 +298,7 @@ cargo build --offline --release
 
 | Suite | Tests | Covers |
 | :--- | ---: | :--- |
-| `lib` (`src/`) | 62 | CPU/cache/VFP helpers, controller/display, atomic profile persistence + corrupt backup, keymap JSON/TOML/delete-guard, GUI input filters (`SlowMenu`), profile deletion/validation, worker boot/reboot/publish, virtual body pointer handling, native dialog byte/dash parsing, SD editor virtual tree/collision/MBR FAT32 `mtools` packaging and cleanup |
+| `lib` (`src/`) | 63 | CPU/cache/VFP helpers, controller/display, atomic profile persistence + corrupt backup, keymap JSON/TOML/delete-guard, GUI input filters (`SlowMenu`), profile deletion/validation, worker boot/reboot/publish, virtual body pointer handling, native dialog byte/dash parsing, SD editor virtual tree/collision/MBR FAT32 `mtools` packaging + pure-Rust `fat32.rs` LFN round-trip and cleanup |
 | `armv5te` | 16 | ARMv5TE/Thumb decoding, DSP ops, CP15 MMU/abort semantics, block-cache execution/IRQ/self-mod regression tests |
 | `sc6531e_bus` | 65 | Peripherals, LCDC/CAP/`OSD1..3`, dynamic QVGA panel, HW JPEG decode/convert, SFC, SDIO/SDHC/CMD6/Stage 2 IRQ+`R1b`+streaming `File`, `ZIPDEC` short-chunk `0x5A` header, keypad queues/IRQs, chip-variant keymaps, reversible `ADI` chip switching, timers, AON/ADI/DSP handshakes, and Batch 1 safety/cap regressions |
 | `single_step` | 1 | Optional SingleStepTests/ARM7TDMI harness (runs when JSON vectors are present, skips otherwise) |
@@ -307,7 +311,7 @@ src/
 ├── bus/          SC6531E / SC6531BA memory map + bus wiring
 ├── periph/       LCDC/GC9106, HW JPEG picture block, SFC, SDIO, keypad, timers, ADI/PMIC, DSP, ZIPDEC…
 ├── config/       Profile/BootMode/ChipVariant store (`profiles.rs`) + decoupled keymaps (`keymap.rs`)
-├── ui/           egui app, matte-graphite theme, keymap matrix editor, SD image editor, worker, it2163 shell, dialogs
+├── ui/           egui app, matte-graphite theme, keymap matrix editor, SD image editor (`sd_editor.rs`, `fat32.rs`), worker, it2163 shell, dialogs
 └── main.rs       CLI parsing, headless/recon runner, GUI startup
 tests/            ARMv5TE, bus/peripheral, single-step integration tests
 examples/         Keypad/keymap diagnostics

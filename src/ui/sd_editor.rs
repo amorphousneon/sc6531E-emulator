@@ -725,6 +725,70 @@ fn package_tree_cancellable(
             "Image size must be between {MIN_IMAGE_MB} and {MAX_IMAGE_MB} MB"
         ));
     }
+    #[cfg(target_os = "windows")]
+    {
+        validate_tree_names(tree)?;
+        let (_dirs, files) = inspect_dir_entries(tree);
+        for (parts, file) in &files {
+            let meta = std::fs::metadata(&file.source).map_err(|e| {
+                format!(
+                    "Source file {} (for {}) is missing or unreadable: {e}",
+                    file.source.display(),
+                    mtools_path(parts)
+                )
+            })?;
+            if !meta.is_file() {
+                return Err(format!(
+                    "Source path {} (for {}) is not a regular file",
+                    file.source.display(),
+                    mtools_path(parts)
+                ));
+            }
+        }
+        if dest.file_name().is_none() {
+            return Err("Output path needs a file name".to_string());
+        }
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Cannot create output folder {}: {e}", parent.display()))?;
+        let file_name = dest
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "sd.img".to_string());
+        let tmp = parent.join(format!(
+            ".{file_name}.tmp-{}-{}",
+            std::process::id(),
+            unique_nanos()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+        let res = super::fat32::package_fat32_native(tree, size_mb, &tmp, cancel).and_then(|sz| {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Packaging cancelled.".to_string());
+            }
+            if dest.exists() {
+                let _ = std::fs::remove_file(dest);
+            }
+            std::fs::rename(&tmp, dest).map_err(|e| {
+                format!(
+                    "Could not replace {} from {}: {e}",
+                    dest.display(),
+                    tmp.display()
+                )
+            })?;
+            Ok(sz)
+        });
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return res;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+
     if dest.to_string_lossy().contains("@@") {
         return Err("Output path cannot contain '@@' (reserved by mtools syntax)".to_string());
     }
@@ -861,6 +925,7 @@ fn package_tree_cancellable(
     }
     let size = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
     Ok(size)
+    }
 }
 
 fn extract_image_tree(
@@ -868,18 +933,27 @@ fn extract_image_tree(
     partition_offset: Option<u64>,
     extract_dir: &Path,
 ) -> Result<SdDir, String> {
-    if partition_offset.is_some() && image.to_string_lossy().contains("@@") {
-        return Err(format!(
-            "Cannot open MBR image whose path contains '@@' (reserved by mtools): {}",
-            image.display()
-        ));
+    #[cfg(target_os = "windows")]
+    {
+        super::fat32::extract_fat32_native(image, partition_offset, extract_dir)?;
+        return scan_dir(extract_dir, EntryOrigin::Existing, 0);
     }
-    if !tool_exists("mcopy") {
-        return Err(mtools_missing_message("mcopy"));
+    #[cfg(not(target_os = "windows"))]
+    {
+        if partition_offset.is_some() && image.to_string_lossy().contains("@@") {
+            return Err(format!(
+                "Cannot open MBR image whose path contains '@@' (reserved by mtools): {}",
+                image.display()
+            ));
+        }
+        if !tool_exists("mcopy") {
+            return Err(mtools_missing_message("mcopy"));
+        }
+        std::fs::File::open(image)
+            .map_err(|e| format!("Cannot read image {}: {e}", image.display()))?;
+        execute_spec(&mcopy_extract_command(image, partition_offset, extract_dir))?;
+        scan_dir(extract_dir, EntryOrigin::Existing, 0)
     }
-    std::fs::File::open(image).map_err(|e| format!("Cannot read image {}: {e}", image.display()))?;
-    execute_spec(&mcopy_extract_command(image, partition_offset, extract_dir))?;
-    scan_dir(extract_dir, EntryOrigin::Existing, 0)
 }
 
 fn format_size(bytes: u64) -> String {
@@ -899,6 +973,12 @@ fn format_size(bytes: u64) -> String {
 }
 
 fn default_save_path() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    if let Some(appdata) = std::env::var_os("LOCALAPPDATA")
+        && !appdata.is_empty()
+    {
+        return PathBuf::from(appdata).join("sc6531e-emu").join("sd.img");
+    }
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
         && !xdg.is_empty()
     {

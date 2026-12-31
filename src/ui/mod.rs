@@ -6,6 +6,8 @@
 
 pub mod body;
 pub mod dialogs;
+#[cfg(any(test, target_os = "windows"))]
+mod fat32;
 pub mod keymap_editor;
 pub mod sd_editor;
 pub mod theme;

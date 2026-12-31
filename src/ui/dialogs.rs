@@ -1,4 +1,7 @@
-//! Native file picker helpers using `kdialog` or `zenity` (zero extra crates).
+//! Native file picker helpers (zero extra crates).
+//!
+//! Uses `kdialog` or `zenity` on Linux/Unix and `System.Windows.Forms` via
+//! PowerShell (hidden window, `-STA`) on Windows.
 //!
 //! The dialog runs on a short-lived helper thread so the emulation worker and
 //! egui repaint loop never block while the user browses for a `.bin` file.
@@ -117,17 +120,30 @@ fn spawn_paths_pick(
 }
 
 fn pick_paths_blocking(start_dir: Option<&Path>, spec: &PickSpec) -> DialogPathsResult {
-    match try_kdialog_paths(start_dir, spec) {
-        Ok(paths) => DialogPathsResult { paths, error: None },
-        Err(kdialog_err) => match try_zenity_paths(start_dir, spec) {
+    #[cfg(target_os = "windows")]
+    {
+        return match try_windows_dialog_paths(start_dir, spec) {
             Ok(paths) => DialogPathsResult { paths, error: None },
-            Err(zenity_err) => DialogPathsResult {
+            Err(err) => DialogPathsResult {
                 paths: Vec::new(),
-                error: Some(format!(
-                    "File dialog unavailable (kdialog: {kdialog_err}; zenity: {zenity_err})"
-                )),
+                error: Some(format!("File dialog unavailable ({err})")),
             },
-        },
+        };
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        match try_kdialog_paths(start_dir, spec) {
+            Ok(paths) => DialogPathsResult { paths, error: None },
+            Err(kdialog_err) => match try_zenity_paths(start_dir, spec) {
+                Ok(paths) => DialogPathsResult { paths, error: None },
+                Err(zenity_err) => DialogPathsResult {
+                    paths: Vec::new(),
+                    error: Some(format!(
+                        "File dialog unavailable (kdialog: {kdialog_err}; zenity: {zenity_err})"
+                    )),
+                },
+            },
+        }
     }
 }
 
@@ -142,6 +158,7 @@ fn paths_dialog_title(spec: &PickSpec) -> &str {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn start_with_slash(start: &Path) -> String {
     let mut dir = start.to_string_lossy().into_owned();
     if !dir.ends_with('/') {
@@ -150,6 +167,7 @@ fn start_with_slash(start: &Path) -> String {
     dir
 }
 
+#[cfg(any(test, not(target_os = "windows")))]
 fn sanitize_kdialog_path(path: &Path) -> std::ffi::OsString {
     if let Some(s) = path.to_str()
         && path.is_relative()
@@ -218,6 +236,7 @@ fn run_command_with_timeout(
 
 const DIALOG_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
+#[cfg(not(target_os = "windows"))]
 fn try_kdialog_paths(start_dir: Option<&Path>, spec: &PickSpec) -> Result<Vec<PathBuf>, String> {
     let start = dialog_start(start_dir);
     let mut cmd = Command::new("kdialog");
@@ -262,6 +281,7 @@ fn try_kdialog_paths(start_dir: Option<&Path>, spec: &PickSpec) -> Result<Vec<Pa
     interpret_paths("kdialog", run_command_with_timeout(cmd, DIALOG_TIMEOUT), b'\n')
 }
 
+#[cfg(not(target_os = "windows"))]
 fn try_zenity_paths(start_dir: Option<&Path>, spec: &PickSpec) -> Result<Vec<PathBuf>, String> {
     let start = dialog_start(start_dir);
     let mut cmd = Command::new("zenity");
@@ -430,19 +450,30 @@ pub fn pick_bin_file_async(
 }
 
 fn pick_bin_file_blocking(start_dir: Option<&Path>) -> DialogResult {
-    let (path, error) = match try_kdialog(start_dir) {
-        Ok(path) => (path, None),
-        Err(kdialog_err) => match try_zenity(start_dir) {
+    #[cfg(target_os = "windows")]
+    {
+        let (path, error) = match try_windows_bin_dialog(start_dir) {
             Ok(path) => (path, None),
-            Err(zenity_err) => (
-                None,
-                Some(format!(
-                    "File dialog unavailable (kdialog: {kdialog_err}; zenity: {zenity_err})"
-                )),
-            ),
-        },
-    };
-    DialogResult { path, error }
+            Err(err) => (None, Some(format!("File dialog unavailable ({err})"))),
+        };
+        return DialogResult { path, error };
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let (path, error) = match try_kdialog(start_dir) {
+            Ok(path) => (path, None),
+            Err(kdialog_err) => match try_zenity(start_dir) {
+                Ok(path) => (path, None),
+                Err(zenity_err) => (
+                    None,
+                    Some(format!(
+                        "File dialog unavailable (kdialog: {kdialog_err}; zenity: {zenity_err})"
+                    )),
+                ),
+            },
+        };
+        DialogResult { path, error }
+    }
 }
 
 fn dialog_start(start_dir: Option<&Path>) -> PathBuf {
@@ -457,11 +488,13 @@ fn dialog_start(start_dir: Option<&Path>) -> PathBuf {
         }
     }
     std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+#[cfg(not(target_os = "windows"))]
 fn try_kdialog(start_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
     let start = dialog_start(start_dir);
     let mut cmd = Command::new("kdialog");
@@ -473,6 +506,7 @@ fn try_kdialog(start_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
     interpret_output("kdialog", run_command_with_timeout(cmd, DIALOG_TIMEOUT))
 }
 
+#[cfg(not(target_os = "windows"))]
 fn try_zenity(start_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
     let start = dialog_start(start_dir);
     let mut cmd = Command::new("zenity");
@@ -487,6 +521,7 @@ fn try_zenity(start_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
     interpret_output("zenity", run_command_with_timeout(cmd, DIALOG_TIMEOUT))
 }
 
+#[cfg(not(target_os = "windows"))]
 fn interpret_output(
     program: &str,
     output: io::Result<std::process::Output>,
@@ -512,4 +547,150 @@ fn interpret_output(
             Err(msg.to_string())
         }
     }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_dialog_script() -> &'static str {
+    r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$kind = $env:SC6531_DLG_KIND
+$title = $env:SC6531_DLG_TITLE
+$dir = $env:SC6531_DLG_DIR
+$name = $env:SC6531_DLG_NAME
+$filter = $env:SC6531_DLG_FILTER
+if ($kind -eq 'dir') {
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = $title
+    if ($dir) { $dlg.SelectedPath = $dir }
+    $dlg.ShowNewFolderButton = $true
+    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        [Console]::Out.Write($dlg.SelectedPath)
+        exit 0
+    }
+    exit 1
+} elseif ($kind -eq 'save') {
+    $dlg = New-Object System.Windows.Forms.SaveFileDialog
+    $dlg.Title = $title
+    if ($dir) { $dlg.InitialDirectory = $dir }
+    if ($name) { $dlg.FileName = $name }
+    if ($filter) { $dlg.Filter = $filter }
+    $dlg.OverwritePrompt = $true
+    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        [Console]::Out.Write($dlg.FileName)
+        exit 0
+    }
+    exit 1
+} else {
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.Title = $title
+    if ($dir) { $dlg.InitialDirectory = $dir }
+    if ($filter) { $dlg.Filter = $filter }
+    if ($kind -eq 'multi') { $dlg.Multiselect = $true }
+    if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+        if ($kind -eq 'multi') {
+            [Console]::Out.Write(($dlg.FileNames -join [char]0))
+        } else {
+            [Console]::Out.Write($dlg.FileName)
+        }
+        exit 0
+    }
+    exit 1
+}
+"#
+}
+
+#[cfg(target_os = "windows")]
+fn run_windows_dialog(
+    kind: &str,
+    title: &str,
+    start: &Path,
+    name: &str,
+    filter: &str,
+    sep: u8,
+) -> Result<Vec<PathBuf>, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-STA",
+        "-Command",
+        windows_dialog_script(),
+    ])
+    .env("SC6531_DLG_KIND", kind)
+    .env("SC6531_DLG_TITLE", title)
+    .env("SC6531_DLG_DIR", start.as_os_str())
+    .env("SC6531_DLG_NAME", name)
+    .env("SC6531_DLG_FILTER", filter)
+    .creation_flags(CREATE_NO_WINDOW);
+
+    interpret_paths(
+        "powershell.exe",
+        run_command_with_timeout(cmd, DIALOG_TIMEOUT),
+        sep,
+    )
+}
+
+#[cfg(target_os = "windows")]
+fn try_windows_dialog_paths(
+    start_dir: Option<&Path>,
+    spec: &PickSpec,
+) -> Result<Vec<PathBuf>, String> {
+    let start = dialog_start(start_dir);
+    let title = paths_dialog_title(spec);
+    match spec {
+        PickSpec::ImageFile => run_windows_dialog(
+            "open",
+            title,
+            &start,
+            "",
+            "SD card images (*.img)|*.img|All files (*.*)|*.*",
+            b'\n',
+        ),
+        PickSpec::SaveImage { suggested_name } => run_windows_dialog(
+            "save",
+            title,
+            &start,
+            suggested_name,
+            "SD card images (*.img)|*.img|All files (*.*)|*.*",
+            b'\n',
+        ),
+        PickSpec::KeymapFile => run_windows_dialog(
+            "open",
+            title,
+            &start,
+            "",
+            "Keymap files (*.toml;*.json)|*.toml;*.json|All files (*.*)|*.*",
+            b'\n',
+        ),
+        PickSpec::SaveKeymap { suggested_name } => run_windows_dialog(
+            "save",
+            title,
+            &start,
+            suggested_name,
+            "Keymap files (*.toml;*.json)|*.toml;*.json|All files (*.*)|*.*",
+            b'\n',
+        ),
+        PickSpec::Directory { .. } => run_windows_dialog("dir", title, &start, "", "", b'\n'),
+        PickSpec::MultipleFiles => {
+            run_windows_dialog("multi", title, &start, "", "All files (*.*)|*.*", b'\0')
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn try_windows_bin_dialog(start_dir: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    let start = dialog_start(start_dir);
+    let paths = run_windows_dialog(
+        "open",
+        "Select .bin or .img file",
+        &start,
+        "",
+        "Binary files (*.bin;*.img)|*.bin;*.img|All files (*.*)|*.*",
+        b'\n',
+    )?;
+    Ok(paths.into_iter().next())
 }
